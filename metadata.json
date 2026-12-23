@@ -1,0 +1,6 @@
+{
+  "name": "iNTERFACE 3.0",
+  "description": "Steel distributor ERP, field-employee mobile PWA, and QR Connect service portal.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,154 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'work.sayak@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidBranding(data) {
+      return data.keys().hasAll(['companyName', 'appName', 'primaryColor', 'accentColor']) &&
+        data.keys().hasOnly([
+          'companyName', 'appName', 'shortName', 'logoUrl',
+          'primaryColor', 'accentColor', 'supportPhone', 'supportEmail', 'publicBaseUrl'
+        ]) &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120 &&
+        data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 60 &&
+        data.primaryColor is string && data.primaryColor.matches('^#[0-9a-fA-F]{6}$') &&
+        data.accentColor is string && data.accentColor.matches('^#[0-9a-fA-F]{6}$') &&
+        (!('shortName' in data) || (data.shortName is string && data.shortName.size() <= 16)) &&
+        (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 200000)) &&
+        (!('supportPhone' in data) || (data.supportPhone is string && data.supportPhone.size() <= 20)) &&
+        (!('supportEmail' in data) || (data.supportEmail is string && data.supportEmail.size() <= 120)) &&
+        (!('publicBaseUrl' in data) || (data.publicBaseUrl is string && data.publicBaseUrl.size() <= 200));
+    }
+
+    function isValidPublicPartner(data) {
+      return data.keys().hasAll(['code', 'name', 'phone', 'districtName']) &&
+        data.keys().hasOnly([
+          'partnerId', 'code', 'name', 'phone', 'block', 'districtName',
+          'assignedEmployeeIds', 'assignedToNames'
+        ]) &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 40 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 20 &&
+        data.districtName is string && data.districtName.size() <= 100 &&
+        (!('block' in data) || (data.block is string && data.block.size() <= 100)) &&
+        (!('partnerId' in data) || (data.partnerId is string && data.partnerId.size() <= 64)) &&
+        (!('assignedEmployeeIds' in data) || (data.assignedEmployeeIds is list && data.assignedEmployeeIds.size() <= 20)) &&
+        (!('assignedToNames' in data) || (data.assignedToNames is list && data.assignedToNames.size() <= 20));
+    }
+
+    function isValidQrcTicket(data) {
+      return data.keys().hasAll(['ticketNo', 'status', 'name', 'contactNo', 'serviceType', 'serviceRequired', 'partnerCode']) &&
+        data.keys().hasOnly([
+          'ticketNo', 'date', 'createdAtIso', 'daysOpen', 'status',
+          'name', 'contactNo', 'serviceType', 'serviceRequired',
+          'partnerId', 'partnerCode', 'dealerName', 'dealerPhone', 'dealerBlock', 'districtName',
+          'assignedEmployeeIds', 'assignedToNames', 'contactDate', 'modeOfService', 'notes'
+        ]) &&
+        data.ticketNo is string && data.ticketNo.size() >= 1 && data.ticketNo.size() <= 40 &&
+        data.status in ['OPEN', 'ATTENDED'] &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.contactNo is string && data.contactNo.matches('^[0-9]{10}$') &&
+        data.serviceType is string && data.serviceType.size() >= 1 && data.serviceType.size() <= 100 &&
+        data.serviceRequired is string && data.serviceRequired.size() >= 2 && data.serviceRequired.size() <= 1000 &&
+        data.partnerCode is string && data.partnerCode.size() >= 1 && data.partnerCode.size() <= 40 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+        (!('modeOfService' in data) || (data.modeOfService is string && data.modeOfService.size() <= 30)) &&
+        (!('dealerName' in data) || (data.dealerName is string && data.dealerName.size() <= 160)) &&
+        (!('dealerPhone' in data) || (data.dealerPhone is string && data.dealerPhone.size() <= 20)) &&
+        (!('dealerBlock' in data) || (data.dealerBlock is string && data.dealerBlock.size() <= 100)) &&
+        (!('districtName' in data) || (data.districtName is string && data.districtName.size() <= 100)) &&
+        (!('assignedEmployeeIds' in data) || (data.assignedEmployeeIds is list && data.assignedEmployeeIds.size() <= 20)) &&
+        (!('assignedToNames' in data) || (data.assignedToNames is list && data.assignedToNames.size() <= 20));
+    }
+
+    // Public branding config (readable by QR & login screens, writable only by admin)
+    match /publicBranding/{docId} {
+      allow get: if isValidId(docId);
+      allow create, update: if isAdmin() && isValidId(docId) && isValidBranding(incoming());
+      allow delete: if false;
+    }
+
+    // Minimal public partner card for QR scans (single doc get only; no blanket list scraping)
+    match /publicPartners/{partnerCode} {
+      allow get: if isValidId(partnerCode);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(partnerCode) && isValidPublicPartner(incoming());
+      allow delete: if isAdmin() && isValidId(partnerCode);
+    }
+
+    // QR Connect tickets: public can CREATE validated OPEN tickets; staff/admin can read and resolve
+    match /qrcTickets/{ticketId} {
+      allow get: if isVerified() && isValidId(ticketId);
+      allow list: if isVerified() && (
+        isAdmin() ||
+        request.auth.uid in resource.data.assignedEmployeeIds ||
+        resource.data.status in ['OPEN', 'ATTENDED']
+      );
+      allow create: if isValidId(ticketId) &&
+        isValidQrcTicket(incoming()) &&
+        incoming().status == 'OPEN';
+      allow update: if isVerified() &&
+        isValidId(ticketId) &&
+        isValidQrcTicket(incoming()) &&
+        (
+          isAdmin() ||
+          (
+            existing().status == 'OPEN' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'contactDate', 'modeOfService', 'notes'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(ticketId);
+    }
+
+    // Authenticated ERP operational slices
+    match /workspace/{sliceId} {
+      allow get: if isVerified() && isValidId(sliceId);
+      allow list: if isAdmin();
+      allow create, update: if isVerified() &&
+        isValidId(sliceId) &&
+        incoming().keys().hasAll(['slice', 'payload', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['slice', 'payload', 'updatedBy', 'updatedAt']) &&
+        incoming().slice is string && incoming().slice.size() <= 40 &&
+        incoming().payload is map &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(sliceId);
+    }
+
+    // Admin membership directory (read own, write never from client)
+    match /admins/{uid} {
+      allow get: if isVerified() && isValidId(uid) && uid == request.auth.uid;
+      allow write: if false;
+    }
+  }
+}

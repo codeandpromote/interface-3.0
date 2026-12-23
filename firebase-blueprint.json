@@ -1,0 +1,90 @@
+{
+  "entities": {
+    "BrandingConfig": {
+      "title": "BrandingConfig",
+      "description": "Dynamic white-label branding configuration editable from Admin panel.",
+      "type": "object",
+      "properties": {
+        "companyName": { "type": "string", "maxLength": 120 },
+        "appName": { "type": "string", "maxLength": 60 },
+        "shortName": { "type": "string", "maxLength": 16 },
+        "logoUrl": { "type": "string", "maxLength": 200000 },
+        "primaryColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "accentColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "supportPhone": { "type": "string", "maxLength": 20 },
+        "supportEmail": { "type": "string", "maxLength": 120 },
+        "publicBaseUrl": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["companyName", "appName", "primaryColor", "accentColor"]
+    },
+    "ChannelPartnerPublic": {
+      "title": "ChannelPartnerPublic",
+      "description": "Minimal non-sensitive dealer lookup document exposed to the public QR feedback form.",
+      "type": "object",
+      "properties": {
+        "partnerId": { "type": "string", "maxLength": 64 },
+        "code": { "type": "string", "maxLength": 40 },
+        "name": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "block": { "type": "string", "maxLength": 100 },
+        "districtName": { "type": "string", "maxLength": 100 },
+        "assignedEmployeeIds": { "type": "array" },
+        "assignedToNames": { "type": "array" }
+      },
+      "required": ["code", "name", "phone", "districtName"]
+    },
+    "QrcTicket": {
+      "title": "QrcTicket",
+      "description": "Customer service ticket created by scanning a Channel Partner QR code.",
+      "type": "object",
+      "properties": {
+        "ticketNo": { "type": "string", "maxLength": 40 },
+        "date": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["OPEN", "ATTENDED"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "contactNo": { "type": "string", "pattern": "^[0-9]{10}$" },
+        "serviceType": { "type": "string", "maxLength": 100 },
+        "serviceRequired": { "type": "string", "minLength": 2, "maxLength": 1000 },
+        "partnerCode": { "type": "string", "maxLength": 40 },
+        "dealerName": { "type": "string", "maxLength": 160 },
+        "modeOfService": { "type": "string", "maxLength": 30 },
+        "notes": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["ticketNo", "status", "name", "contactNo", "serviceType", "serviceRequired", "partnerCode"]
+    },
+    "WorkspaceSnapshot": {
+      "title": "WorkspaceSnapshot",
+      "description": "Primary operational state document synced for authenticated admins/employees (split by domain slice).",
+      "type": "object",
+      "properties": {
+        "slice": { "type": "string", "maxLength": 40 },
+        "payload": { "type": "object" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slice", "payload", "updatedBy", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/publicBranding/active": {
+      "schema": { "$ref": "#/entities/BrandingConfig" },
+      "description": "Public brand header configuration rendered on the login screen and QR Connect form."
+    },
+    "/publicPartners/{partnerCode}": {
+      "schema": { "$ref": "#/entities/ChannelPartnerPublic" },
+      "description": "Minimal public dealer metadata resolved when a customer scans a partner QR code."
+    },
+    "/qrcTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/QrcTicket" },
+      "description": "Publicly creatable QR Connect service requests managed by staff."
+    },
+    "/workspace/{sliceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSnapshot" },
+      "description": "Authenticated operational ERP/CRM state slices (master, sales, workplace, field, config)."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/WorkspaceSnapshot" },
+      "description": "Admin role membership lookup documents."
+    }
+  }
+}
