@@ -271,6 +271,7 @@ export function EmployeesView() {
         geoLng: Number(editing.geoLng || 88.3639),
         territories: editing.territories || [dist.name],
         role: editing.role || 'employee',
+        assignedWarehouseId: editing.role === 'warehouse' ? editing.assignedWarehouseId || prev.warehouses[0]?.id : undefined,
         active: editing.active ?? true,
         todayStatus: editing.todayStatus || 'Absent',
       };
@@ -359,6 +360,20 @@ export function EmployeesView() {
                   <option value="employee">Field Staff (ASM / General)</option>
                 </select>
               </label>
+              {editing.role === 'warehouse' && (
+                <label className="text-xs font-medium text-slate-700 space-y-1">
+                  <span>Assigned Warehouse *</span>
+                  <select
+                    value={editing.assignedWarehouseId || data.warehouses[0]?.id || ''}
+                    onChange={(e) => setEditing({ ...editing, assignedWarehouseId: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                  >
+                    {data.warehouses.map((w) => (
+                      <option key={w.id} value={w.id}>{w.name}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <label className="flex items-center gap-2 text-xs font-medium text-slate-700 pt-5 cursor-pointer">
                 <input
                   type="checkbox"
@@ -843,6 +858,8 @@ export function ChannelPartnersView() {
       landmark: editing.landmark?.trim() || '',
       addedOn: editing.addedOn || todayIsoDate(),
       addedBy: editing.addedBy || 'Admin',
+      geoLat: typeof editing.geoLat === 'number' && Number.isFinite(editing.geoLat) ? editing.geoLat : undefined,
+      geoLng: typeof editing.geoLng === 'number' && Number.isFinite(editing.geoLng) ? editing.geoLng : undefined,
     };
 
     updateState((prev) => ({
@@ -993,6 +1010,67 @@ export function ChannelPartnersView() {
                 <span>Landmark</span>
                 <input value={editing.landmark || ''} onChange={(e) => setEditing({ ...editing, landmark: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               </label>
+              <div className="md:col-span-2 rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800">Partner GPS Location (100 m Visit Geofence)</p>
+                    <p className="text-[11px] text-slate-500">Field staff can only mark visits within 100 meters of these coordinates.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!navigator.geolocation) return notify('GPS is not supported on this browser.', 'error');
+                      navigator.geolocation.getCurrentPosition(
+                        (pos) => {
+                          setEditing((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  geoLat: Number(pos.coords.latitude.toFixed(6)),
+                                  geoLng: Number(pos.coords.longitude.toFixed(6)),
+                                }
+                              : prev
+                          );
+                          notify('Captured current GPS coordinates.');
+                        },
+                        () => notify('Could not read GPS location. Enter coordinates manually.', 'error'),
+                        { enableHighAccuracy: true, timeout: 10000 }
+                      );
+                    }}
+                    className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100"
+                  >
+                    Use Current GPS
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="text-xs font-medium text-slate-700 space-y-1">
+                    <span>Latitude</span>
+                    <input
+                      type="number"
+                      step="0.000001"
+                      placeholder="e.g. 22.842800"
+                      value={editing.geoLat ?? ''}
+                      onChange={(e) =>
+                        setEditing({ ...editing, geoLat: e.target.value ? Number(e.target.value) : undefined })
+                      }
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono"
+                    />
+                  </label>
+                  <label className="text-xs font-medium text-slate-700 space-y-1">
+                    <span>Longitude</span>
+                    <input
+                      type="number"
+                      step="0.000001"
+                      placeholder="e.g. 88.655200"
+                      value={editing.geoLng ?? ''}
+                      onChange={(e) =>
+                        setEditing({ ...editing, geoLng: e.target.value ? Number(e.target.value) : undefined })
+                      }
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono"
+                    />
+                  </label>
+                </div>
+              </div>
             </div>
           </div>
         </div>

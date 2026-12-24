@@ -667,7 +667,39 @@ export function AccountAccessView() {
   const [seeding, setSeeding] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [draftPasswords, setDraftPasswords] = useState<Record<string, string>>({});
+  const [draftWarehouses, setDraftWarehouses] = useState<Record<string, string>>({});
   const [savingEmail, setSavingEmail] = useState('');
+  const [revokingEmail, setRevokingEmail] = useState('');
+  const [pilotUsersList, setPilotUsersList] = useState<
+    {
+      email: string;
+      name: string;
+      role: string;
+      warehouseId?: string;
+      hasBoundDevice?: boolean;
+      boundDeviceLabel?: string;
+      boundAt?: string;
+    }[]
+  >([]);
+
+  React.useEffect(() => {
+    if (!pilotToken || currentRole !== 'admin') return;
+    let cancelled = false;
+    fetch('/api/pilot-auth/users', {
+      headers: { Authorization: `Bearer ${pilotToken}` },
+      cache: 'no-store',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { users?: typeof pilotUsersList } | null) => {
+        if (!cancelled && Array.isArray(body?.users)) {
+          setPilotUsersList(body.users);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [pilotToken, currentRole]);
 
   const handleSeed = async () => {
     setSeeding(true);
@@ -689,16 +721,30 @@ export function AccountAccessView() {
     }
   };
 
-  const handleSetPilotPassword = async (acc: { email: string; name: string; role: string }) => {
+  const handleSetPilotPassword = async (acc: {
+    email: string;
+    name: string;
+    role: string;
+    assignedWarehouseId?: string;
+  }) => {
     if (!pilotToken) {
       notify('Sign in with your Pilot Admin password to set staff passwords.', 'info');
       return;
     }
     const nextPassword = draftPasswords[acc.email] || '';
-    if (nextPassword.length < 8) {
+    const existing = pilotUsersList.find((u) => u.email === acc.email.toLowerCase());
+    if (!existing && nextPassword.length < 8) {
       notify('Enter at least 8 characters for the password.', 'error');
       return;
     }
+    if (nextPassword && nextPassword.length < 8) {
+      notify('Password must be at least 8 characters.', 'error');
+      return;
+    }
+    const warehouseId =
+      acc.role === 'warehouse'
+        ? draftWarehouses[acc.email] || acc.assignedWarehouseId || data.warehouses[0]?.id
+        : undefined;
     setSavingEmail(acc.email);
     try {
       const res = await fetch('/api/pilot-auth/users', {
@@ -711,20 +757,52 @@ export function AccountAccessView() {
           email: acc.email,
           name: acc.name,
           role: acc.role,
-          password: nextPassword,
+          password: nextPassword || undefined,
+          warehouseId,
         }),
       });
-      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      const body = (await res.json().catch(() => ({}))) as { error?: string; users?: typeof pilotUsersList };
       if (!res.ok) {
-        notify(body.error || 'Could not update password.', 'error');
+        notify(body.error || 'Could not update account.', 'error');
         return;
       }
+      if (Array.isArray(body.users)) setPilotUsersList(body.users);
       setDraftPasswords((prev) => ({ ...prev, [acc.email]: '' }));
-      notify(`Pilot password saved for ${acc.email}.`);
+      notify(
+        nextPassword
+          ? `Pilot password saved for ${acc.email}.`
+          : `Warehouse assignment updated for ${acc.email}.`
+      );
     } catch {
-      notify('Network error while saving password.', 'error');
+      notify('Network error while saving account.', 'error');
     } finally {
       setSavingEmail('');
+    }
+  };
+
+  const handleRevokeDevice = async (email: string) => {
+    if (!pilotToken) return;
+    setRevokingEmail(email);
+    try {
+      const res = await fetch('/api/pilot-auth/revoke-device', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${pilotToken}`,
+        },
+        body: JSON.stringify({ email }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { error?: string; users?: typeof pilotUsersList };
+      if (!res.ok) {
+        notify(body.error || 'Could not revoke device.', 'error');
+        return;
+      }
+      if (Array.isArray(body.users)) setPilotUsersList(body.users);
+      notify(`Device revoked for ${email}. Active sessions signed out; next login binds a new device.`);
+    } catch {
+      notify('Network error while revoking device.', 'error');
+    } finally {
+      setRevokingEmail('');
     }
   };
 
@@ -734,16 +812,18 @@ export function AccountAccessView() {
       role: 'admin' as const,
       position: 'OWNER',
       email: BOOTSTRAP_ADMIN_EMAIL,
+      assignedWarehouseId: undefined as string | undefined,
     },
     ...data.employees
-      .filter((e) => e.active && (e.role === 'admin' || e.role === 'aso' || e.role === 'cse' || e.role === 'warehouse'))
+      .filter((e) => e.active)
       .map((e) => ({
         name: e.name,
         role: e.role,
         position: e.positionName,
         email: e.email,
+        assignedWarehouseId: e.assignedWarehouseId,
       })),
-  ];
+  ].filter((a) => a.email);
 
   const canManagePilotPasswords = Boolean(pilotToken && currentRole === 'admin');
 
@@ -828,49 +908,100 @@ export function AccountAccessView() {
               <thead className="bg-slate-50/70 border-b border-slate-200 text-slate-600">
                 <tr>
                   <th className="py-2.5 px-3 text-left font-medium">Staff Name</th>
-                  <th className="py-2.5 px-3 text-left font-medium">Role</th>
-                  <th className="py-2.5 px-3 text-left font-medium">Position</th>
+                  <th className="py-2.5 px-3 text-left font-medium">Role &amp; Warehouse</th>
                   <th className="py-2.5 px-3 text-left font-medium">Login Email</th>
-                  <th className="py-2.5 px-3 text-left font-medium">Default Workspace</th>
+                  <th className="py-2.5 px-3 text-left font-medium">Bound Device</th>
                   {canManagePilotPasswords && (
                     <th className="py-2.5 px-3 text-left font-medium min-w-[230px]">Set Pilot Password</th>
                   )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {roleAccounts.map((acc) => (
-                  <tr key={`${acc.email}-${acc.position}`} className="hover:bg-slate-50/60">
-                    <td className="py-2.5 px-3 font-medium text-slate-900">{acc.name}</td>
-                    <td className="py-2.5 px-3 text-slate-700">{getRoleLabel(acc.role)}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600">{acc.position}</td>
-                    <td className="py-2.5 px-3 font-mono text-blue-800">{acc.email}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600">{getDefaultRouteForRole(acc.role)}</td>
-                    {canManagePilotPasswords && (
-                      <td className="py-2 px-3">
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="password"
-                            placeholder="New password (8+)"
-                            value={draftPasswords[acc.email] || ''}
-                            onChange={(e) =>
-                              setDraftPasswords((prev) => ({ ...prev, [acc.email]: e.target.value }))
-                            }
-                            aria-label={`Set password for ${acc.email}`}
-                            className="w-36 rounded-md border border-slate-300 px-2 py-1 text-xs"
-                          />
-                          <button
-                            type="button"
-                            disabled={savingEmail === acc.email}
-                            onClick={() => handleSetPilotPassword(acc)}
-                            className="rounded-md brand-bg px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50"
-                          >
-                            {savingEmail === acc.email ? '...' : 'Save'}
-                          </button>
-                        </div>
+                {roleAccounts.map((acc) => {
+                  const pUser = pilotUsersList.find((u) => u.email.toLowerCase() === acc.email.toLowerCase());
+                  const isFieldBoundRole = acc.role === 'aso' || acc.role === 'cse' || acc.role === 'employee';
+                  return (
+                    <tr key={`${acc.email}-${acc.position}`} className="hover:bg-slate-50/60">
+                      <td className="py-2.5 px-3">
+                        <div className="font-medium text-slate-900">{acc.name}</div>
+                        <div className="text-[11px] font-mono text-slate-500">{acc.position} · {getDefaultRouteForRole(acc.role)}</div>
                       </td>
-                    )}
-                  </tr>
-                ))}
+                      <td className="py-2.5 px-3">
+                        <div className="text-slate-700 font-medium">{getRoleLabel(acc.role)}</div>
+                        {acc.role === 'warehouse' && (
+                          <div className="mt-1">
+                            {canManagePilotPasswords ? (
+                              <select
+                                value={draftWarehouses[acc.email] || pUser?.warehouseId || acc.assignedWarehouseId || data.warehouses[0]?.id || ''}
+                                onChange={(e) =>
+                                  setDraftWarehouses((prev) => ({ ...prev, [acc.email]: e.target.value }))
+                                }
+                                aria-label={`Warehouse for ${acc.email}`}
+                                className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                              >
+                                {data.warehouses.map((w) => (
+                                  <option key={w.id} value={w.id}>{w.name}</option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className="text-[11px] text-slate-500">
+                                {data.warehouses.find((w) => w.id === (pUser?.warehouseId || acc.assignedWarehouseId))?.name || 'Unassigned'}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-blue-800">{acc.email}</td>
+                      <td className="py-2.5 px-3">
+                        {!isFieldBoundRole ? (
+                          <span className="text-[11px] text-slate-400">Multi-device allowed</span>
+                        ) : pUser?.hasBoundDevice ? (
+                          <div className="space-y-1">
+                            <div className="text-[11px] font-medium text-emerald-700">
+                              {pUser.boundDeviceLabel || 'Bound device'}
+                            </div>
+                            {canManagePilotPasswords && (
+                              <button
+                                type="button"
+                                disabled={revokingEmail === acc.email}
+                                onClick={() => handleRevokeDevice(acc.email)}
+                                className="rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                              >
+                                {revokingEmail === acc.email ? 'Revoking...' : 'Revoke Device'}
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-500">Not bound yet</span>
+                        )}
+                      </td>
+                      {canManagePilotPasswords && (
+                        <td className="py-2 px-3">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="password"
+                              placeholder={pUser ? 'New pwd (optional)' : 'Set pwd (8+ chars)'}
+                              value={draftPasswords[acc.email] || ''}
+                              onChange={(e) =>
+                                setDraftPasswords((prev) => ({ ...prev, [acc.email]: e.target.value }))
+                              }
+                              aria-label={`Set password for ${acc.email}`}
+                              className="w-36 rounded-md border border-slate-300 px-2 py-1 text-xs"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingEmail === acc.email}
+                              onClick={() => handleSetPilotPassword(acc)}
+                              className="rounded-md brand-bg px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50"
+                            >
+                              {savingEmail === acc.email ? '...' : 'Save'}
+                            </button>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

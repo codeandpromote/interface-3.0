@@ -26,7 +26,7 @@ export const FORM_ACCESS_CATALOG = [
   { group: 'Master', items: ['Position', 'Employee', 'State', 'District', 'Channel Partner Type', 'Channel Partner'] },
   { group: 'WorkPlace', items: ['Holiday', 'Notice', 'Expense Type'] },
   { group: 'oTRACK', items: ['Live GPS Feed', 'Route Replay', 'Odometer Verification'] },
-  { group: 'onSALES', items: ['Product Type', 'Product', 'Stock South', 'Stock North', 'Order', 'Confirmed Order', 'Loading Order', 'Loaded Order', 'Visit Purpose', 'Visit Plan'] },
+  { group: 'onSALES', items: ['Product Type', 'Product', 'Stock South', 'Stock North', 'Order', 'Confirmed Order', 'Partial Orders', 'Loading Order', 'Loaded Order', 'All Orders', 'Visit Purpose', 'Visit Plan'] },
   { group: 'Report', items: ['Current Location', 'Route Draw', 'Attendance Details', 'New Channel Partner Details', 'Visit Details', 'Expense Details', 'QRC Connect'] },
   { group: 'Config', items: ['Interface Form Access', 'Interface App Access', 'System Config', 'Branding'] },
 ];
@@ -121,17 +121,47 @@ export function rejectOrderTransition(order: OrderRecord, remarks: string): Orde
   };
 }
 
+export function computeOrderCompletionPct(items: Pick<OrderItem, 'orderedQty' | 'loadedQty' | 'uom'>[]): number {
+  const valid = items.filter((i) => Number(i.orderedQty) > 0);
+  if (valid.length === 0) return 0;
+  const uniqueUoms = new Set(valid.map((i) => i.uom));
+  if (uniqueUoms.size === 1) {
+    const totalOrdered = valid.reduce((sum, i) => sum + Number(i.orderedQty || 0), 0);
+    const totalLoaded = valid.reduce((sum, i) => sum + Math.min(Number(i.orderedQty || 0), Number(i.loadedQty || 0)), 0);
+    return totalOrdered > 0 ? roundNum((totalLoaded / totalOrdered) * 100, 2) : 0;
+  }
+  const sumPct = valid.reduce((sum, i) => {
+    const ordered = Number(i.orderedQty || 0);
+    const loaded = Math.min(ordered, Number(i.loadedQty || 0));
+    return sum + (ordered > 0 ? (loaded / ordered) * 100 : 0);
+  }, 0);
+  return roundNum(sumPct / valid.length, 2);
+}
+
 export function applyLoadingTransition(
   order: OrderRecord,
   stocks: WarehouseStock[],
   loadingQuantities: Record<string, number>,
-  payload: { truckNumber: string; loadingPosition: string; remarks: string; nowIso?: string }
-): { updatedOrder: OrderRecord; updatedStocks: WarehouseStock[]; dispatchId: string } {
-  if (order.status !== 'CONFIRMED' && order.status !== 'PARTIAL LOADING') {
+  payload: {
+    truckNumber: string;
+    driverName: string;
+    driverNumber: string;
+    loadingPosition: string;
+    remarks?: string;
+    nowIso?: string;
+  }
+): { updatedOrder: OrderRecord; updatedStocks: WarehouseStock[]; dispatchId: string; autoClosedAt99: boolean } {
+  if (order.status !== 'CONFIRMED' && order.status !== 'PARTIAL LOADING' && order.status !== 'PARTIAL LOADED') {
     throw new Error(`Order status ${order.status} is not eligible for loading.`);
   }
   if (!payload.truckNumber.trim()) {
     throw new Error('Truck number is required.');
+  }
+  if (!payload.driverName || !payload.driverName.trim()) {
+    throw new Error('Driver name is required.');
+  }
+  if (!payload.driverNumber || !validateIndianPhone(payload.driverNumber.trim())) {
+    throw new Error('Enter a valid 10-digit driver phone number.');
   }
   if (!payload.loadingPosition.trim()) {
     throw new Error('Loading position is required.');
@@ -140,7 +170,7 @@ export function applyLoadingTransition(
   const dispatchItems: { productId: string; productName: string; typeName: string; uom: OrderItem['uom']; qty: number }[] = [];
   let totalLoading = 0;
 
-  const nextItems = order.items.map((item) => {
+  let nextItems = order.items.map((item) => {
     const reqQty = roundNum(Number(loadingQuantities[item.productId] || 0), 3);
     if (reqQty < 0) {
       throw new Error(`Loading quantity for ${item.productName} cannot be negative.`);
@@ -184,15 +214,27 @@ export function applyLoadingTransition(
     };
   });
 
-  const anyRemaining = nextItems.some((item) => item.pendingQty > 0.0001);
+  const completionPct = computeOrderCompletionPct(nextItems);
+  const rawRemaining = nextItems.some((item) => item.pendingQty > 0.0001);
+  const autoClosedAt99 = rawRemaining && completionPct >= 99;
+  if (autoClosedAt99) {
+    nextItems = nextItems.map((item) => ({ ...item, pendingQty: 0 }));
+  }
+
+  const anyRemaining = !autoClosedAt99 && rawRemaining;
   const nextStatus: OrderStatus = anyRemaining ? 'PARTIAL LOADING' : 'LOADING';
   const dispatchId = `DSP-${Date.now().toString(36).toUpperCase()}`;
+  const cleanRemarks = (payload.remarks || '').trim();
+  const autoNote = autoClosedAt99 ? `Auto-closed at ${completionPct}% loaded (99%+ threshold).` : '';
+  const mergedRemarks = [cleanRemarks, autoNote].filter(Boolean).join(' · ') || order.remarks;
 
   const updatedOrder: OrderRecord = {
     ...order,
     status: nextStatus,
     isUpdated: true,
-    remarks: payload.remarks.trim() || order.remarks,
+    remarks: mergedRemarks,
+    completionPct: autoClosedAt99 ? 100 : completionPct,
+    autoClosedAt99: autoClosedAt99 || order.autoClosedAt99,
     items: nextItems,
     dispatches: [
       ...order.dispatches,
@@ -200,8 +242,10 @@ export function applyLoadingTransition(
         id: dispatchId,
         truckNumber: payload.truckNumber.trim().toUpperCase(),
         billNumber: '',
+        driverName: payload.driverName.trim(),
+        driverNumber: payload.driverNumber.trim(),
         loadingPosition: payload.loadingPosition.trim(),
-        remarks: payload.remarks.trim(),
+        remarks: cleanRemarks,
         items: dispatchItems,
         status: 'LOADING',
         createdAt: payload.nowIso || new Date().toISOString(),
@@ -209,42 +253,238 @@ export function applyLoadingTransition(
     ],
   };
 
-  return { updatedOrder, updatedStocks, dispatchId };
+  return { updatedOrder, updatedStocks, dispatchId, autoClosedAt99 };
+}
+
+export function updateDispatchDetails(
+  order: OrderRecord,
+  dispatchId: string,
+  payload: { truckNumber?: string; driverName: string; driverNumber: string; loadingPosition?: string; remarks?: string }
+): OrderRecord {
+  if (!payload.driverName.trim()) {
+    throw new Error('Driver name is required.');
+  }
+  if (!validateIndianPhone(payload.driverNumber.trim())) {
+    throw new Error('Enter a valid 10-digit driver phone number.');
+  }
+  return {
+    ...order,
+    isUpdated: true,
+    dispatches: order.dispatches.map((d) =>
+      d.id === dispatchId
+        ? {
+            ...d,
+            truckNumber: payload.truckNumber?.trim() ? payload.truckNumber.trim().toUpperCase() : d.truckNumber,
+            driverName: payload.driverName.trim(),
+            driverNumber: payload.driverNumber.trim(),
+            loadingPosition: payload.loadingPosition?.trim() || d.loadingPosition,
+            remarks: payload.remarks !== undefined ? payload.remarks.trim() : d.remarks,
+          }
+        : d
+    ),
+  };
 }
 
 export function completeLoadedTransition(
   order: OrderRecord,
   dispatchId: string,
   billNumber: string,
-  remarks?: string
+  remarks?: string,
+  driverOverride?: { driverName?: string; driverNumber?: string }
 ): OrderRecord {
   if (!billNumber.trim()) {
     throw new Error('Bill number is required to mark order as loaded.');
+  }
+  if (driverOverride) {
+    if (driverOverride.driverName !== undefined && !driverOverride.driverName.trim()) {
+      throw new Error('Driver name is required.');
+    }
+    if (driverOverride.driverNumber !== undefined && !validateIndianPhone(driverOverride.driverNumber.trim())) {
+      throw new Error('Enter a valid 10-digit driver phone number.');
+    }
   }
   const nextDispatches = order.dispatches.map((d) =>
     d.id === dispatchId
       ? {
           ...d,
           billNumber: billNumber.trim(),
-          remarks: remarks?.trim() || d.remarks,
+          driverName: driverOverride?.driverName?.trim() || d.driverName,
+          driverNumber: driverOverride?.driverNumber?.trim() || d.driverNumber,
+          remarks: remarks !== undefined ? remarks.trim() : d.remarks,
           status: 'LOADED' as const,
         }
       : d
   );
+  const completionPct = computeOrderCompletionPct(order.items);
   const hasOpenDispatch = nextDispatches.some((d) => d.status === 'LOADING');
-  const anyPending = order.items.some((i) => i.pendingQty > 0.0001);
+  const rawPending = order.items.some((i) => i.pendingQty > 0.0001);
+  const autoClosedAt99 = Boolean(order.autoClosedAt99) || (rawPending && completionPct >= 99);
+  const nextItems = autoClosedAt99 ? order.items.map((i) => ({ ...i, pendingQty: 0 })) : order.items;
+  const anyPending = !autoClosedAt99 && rawPending;
+
   const nextStatus: OrderStatus = hasOpenDispatch
     ? 'PARTIAL LOADING'
     : anyPending
       ? 'PARTIAL LOADED'
       : 'LOADED';
 
+  const autoNote = autoClosedAt99 && !order.autoClosedAt99 ? `Auto-closed at ${completionPct}% loaded (99%+ threshold).` : '';
+  const mergedRemarks = [remarks?.trim() || order.remarks, autoNote].filter(Boolean).join(' · ');
+
   return {
     ...order,
     status: nextStatus,
-    remarks: remarks?.trim() || order.remarks,
+    remarks: mergedRemarks,
     isUpdated: true,
+    items: nextItems,
+    completionPct: autoClosedAt99 ? 100 : completionPct,
+    autoClosedAt99: autoClosedAt99 || undefined,
     dispatches: nextDispatches,
+  };
+}
+
+export function carryForwardPartialOrder(
+  sourceOrder: OrderRecord,
+  targetOrder: OrderRecord
+): { updatedSource: OrderRecord; updatedTarget: OrderRecord; carriedItemsCount: number } {
+  if (sourceOrder.id === targetOrder.id) {
+    throw new Error('Cannot carry forward an order into itself.');
+  }
+  if (sourceOrder.partnerId !== targetOrder.partnerId) {
+    throw new Error('Carry forward is only allowed between orders of the same channel partner.');
+  }
+  const pendingLines = sourceOrder.items.filter((i) => i.pendingQty > 0.0001);
+  if (pendingLines.length === 0) {
+    throw new Error('No pending balance remains on this order to carry forward.');
+  }
+
+  const nextTargetItems = [...targetOrder.items];
+  for (const line of pendingLines) {
+    const existingIdx = nextTargetItems.findIndex((i) => i.productId === line.productId);
+    if (existingIdx >= 0) {
+      const existing = nextTargetItems[existingIdx];
+      nextTargetItems[existingIdx] = {
+        ...existing,
+        orderedQty: roundNum(existing.orderedQty + line.pendingQty, 3),
+        pendingQty: roundNum(existing.pendingQty + line.pendingQty, 3),
+      };
+    } else {
+      nextTargetItems.push({
+        productId: line.productId,
+        productName: line.productName,
+        typeName: line.typeName,
+        uom: line.uom,
+        orderedQty: line.pendingQty,
+        pendingQty: line.pendingQty,
+        loadedQty: 0,
+      });
+    }
+  }
+
+  const totals = computeOrderTotals(nextTargetItems);
+  const fromIds = Array.from(new Set([...(targetOrder.carriedForwardFromOrderIds || []), sourceOrder.id]));
+  const updatedTarget: OrderRecord = {
+    ...targetOrder,
+    items: nextTargetItems,
+    tmtWeightMt: totals.tmtWeightMt,
+    superlinksBundles: totals.superlinksBundles,
+    isUpdated: true,
+    carriedForwardFromOrderIds: fromIds,
+    remarks: [targetOrder.remarks, `Includes carry-forward balance from ${sourceOrder.id}`].filter(Boolean).join(' · '),
+  };
+
+  const sourceHasOpenLoading = sourceOrder.dispatches.some((d) => d.status === 'LOADING');
+  const updatedSource: OrderRecord = {
+    ...sourceOrder,
+    status: sourceHasOpenLoading ? 'PARTIAL LOADING' : 'LOADED',
+    isUpdated: true,
+    carriedForwardToOrderId: targetOrder.id,
+    items: sourceOrder.items.map((i) => ({ ...i, pendingQty: 0 })),
+    completionPct: computeOrderCompletionPct(sourceOrder.items),
+    remarks: [sourceOrder.remarks, `Balance carried forward to ${targetOrder.id}`].filter(Boolean).join(' · '),
+  };
+
+  return {
+    updatedSource,
+    updatedTarget,
+    carriedItemsCount: pendingLines.length,
+  };
+}
+
+export type DateFilterPreset = 'all' | 'day' | 'month' | 'year' | 'custom';
+
+export function filterByDatePreset(
+  dateStr: string,
+  preset: DateFilterPreset,
+  opts: { day?: string; month?: string; year?: string; fromDate?: string; toDate?: string }
+): boolean {
+  if (!preset || preset === 'all') return true;
+  const d = (dateStr || '').slice(0, 10);
+  if (!d) return false;
+  if (preset === 'day') return !opts.day || d === opts.day;
+  if (preset === 'month') return !opts.month || d.slice(0, 7) === opts.month;
+  if (preset === 'year') return !opts.year || d.slice(0, 4) === opts.year;
+  if (preset === 'custom') {
+    if (opts.fromDate && d < opts.fromDate) return false;
+    if (opts.toDate && d > opts.toDate) return false;
+    return true;
+  }
+  return true;
+}
+
+export const VISIT_GEOFENCE_METERS = 100;
+
+export function checkPartnerGeofence(
+  userLat: number | null | undefined,
+  userLng: number | null | undefined,
+  partnerLat: number | null | undefined,
+  partnerLng: number | null | undefined,
+  maxMeters = VISIT_GEOFENCE_METERS
+): {
+  allowed: boolean;
+  distanceMeters: number | null;
+  hasPartnerCoords: boolean;
+  maxMeters: number;
+  reason?: string;
+} {
+  const hasPartnerCoords =
+    typeof partnerLat === 'number' &&
+    typeof partnerLng === 'number' &&
+    Number.isFinite(partnerLat) &&
+    Number.isFinite(partnerLng);
+  if (!hasPartnerCoords) {
+    return {
+      allowed: false,
+      distanceMeters: null,
+      hasPartnerCoords: false,
+      maxMeters,
+      reason: 'Partner GPS coordinates are not pinned yet. Ask Admin to set location in Master → Channel Partner.',
+    };
+  }
+  const hasUserCoords =
+    typeof userLat === 'number' &&
+    typeof userLng === 'number' &&
+    Number.isFinite(userLat) &&
+    Number.isFinite(userLng);
+  if (!hasUserCoords) {
+    return {
+      allowed: false,
+      distanceMeters: null,
+      hasPartnerCoords: true,
+      maxMeters,
+      reason: 'Live GPS location is required to verify you are within 100 m of the channel partner.',
+    };
+  }
+  const distanceMeters = Math.round(haversineKm(userLat, userLng, partnerLat, partnerLng) * 1000);
+  const allowed = distanceMeters <= maxMeters;
+  return {
+    allowed,
+    distanceMeters,
+    hasPartnerCoords: true,
+    maxMeters,
+    reason: allowed
+      ? undefined
+      : `You are ${distanceMeters} m away from this partner. Visit can only be marked within ${maxMeters} m.`,
   };
 }
 
@@ -453,6 +693,10 @@ export function autoCheckoutStaleAttendance(
     const alreadyHasAutoPoint = (rec.routePoints || []).some((p) =>
       p.label.toLowerCase().includes('auto checked out')
     );
+    const isTwoWheeler = rec.vehicleType === '2 Wheeler Vehicle';
+    const label = isTwoWheeler
+      ? 'Auto Checked Out (12:00 AM IST — Marked Absent: 2W)'
+      : 'Auto Checked Out (12:00 AM IST)';
     const nextPoints: RoutePoint[] = alreadyHasAutoPoint
       ? rec.routePoints || []
       : [
@@ -461,7 +705,7 @@ export function autoCheckoutStaleAttendance(
             lat: endLat,
             lng: endLng,
             timestamp: '23:59:59',
-            label: 'Auto Checked Out (12:00 AM IST)',
+            label,
             kind: 'ping',
             source: lastPt?.source || rec.locationSource,
           },
@@ -472,6 +716,7 @@ export function autoCheckoutStaleAttendance(
       endLat,
       endLng,
       autoCheckedOut: true,
+      markedAbsentAutoCheckout: isTwoWheeler ? true : Boolean(rec.markedAbsentAutoCheckout),
       routePoints: nextPoints,
       gpsDistanceKm: calculateRouteDistanceKm(nextPoints),
     };
@@ -485,6 +730,7 @@ export interface DailyAttendanceRow {
   record: AttendanceRecord | null;
   onDuty: boolean;
   autoCheckedOut: boolean;
+  markedAbsentAutoCheckout: boolean;
 }
 
 export function deriveDailyAttendance(
@@ -510,16 +756,29 @@ export function deriveDailyAttendance(
     const openMatch = matches.find((m) => !m.endTime);
     const record = openMatch || matches[0] || null;
     if (record) {
+      const isAutoClosed = Boolean(record.autoCheckedOut);
+      const isMarkedAbsent2W = Boolean(record.markedAbsentAutoCheckout);
+      if (isAutoClosed) autoClosed += 1;
+      if (isMarkedAbsent2W) {
+        return {
+          employee,
+          status: 'Absent',
+          record,
+          onDuty: false,
+          autoCheckedOut: true,
+          markedAbsentAutoCheckout: true,
+        };
+      }
       present += 1;
       const isOnDuty = !record.endTime;
       if (isOnDuty) onDuty += 1;
-      if (record.autoCheckedOut) autoClosed += 1;
       return {
         employee,
         status: 'Present',
         record,
         onDuty: isOnDuty,
-        autoCheckedOut: Boolean(record.autoCheckedOut),
+        autoCheckedOut: isAutoClosed,
+        markedAbsentAutoCheckout: false,
       };
     }
     return {
@@ -528,6 +787,7 @@ export function deriveDailyAttendance(
       record: null,
       onDuty: false,
       autoCheckedOut: false,
+      markedAbsentAutoCheckout: false,
     };
   });
 
@@ -585,8 +845,10 @@ export function canAccessAdminView(role: UserRole, viewId: string): boolean {
       viewId.startsWith('stock-') ||
       viewId === 'order' ||
       viewId === 'confirmed-order' ||
+      viewId === 'partial-order' ||
       viewId === 'loading-order' ||
-      viewId === 'loaded-order'
+      viewId === 'loaded-order' ||
+      viewId === 'all-orders'
     );
   }
   if (role === 'aso') {
@@ -595,6 +857,8 @@ export function canAccessAdminView(role: UserRole, viewId: string): boolean {
       'channel-partner',
       'order',
       'confirmed-order',
+      'partial-order',
+      'all-orders',
       'visit-plan',
       'visit-details',
       'attendance-details',
@@ -605,7 +869,7 @@ export function canAccessAdminView(role: UserRole, viewId: string): boolean {
   if (role === 'cse') {
     return ['home', 'channel-partner', 'visit-details', 'attendance-details', 'qrc-connect'].includes(viewId);
   }
-  return ['home', 'channel-partner', 'order', 'visit-plan', 'qrc-connect'].includes(viewId);
+  return ['home', 'channel-partner', 'order', 'all-orders', 'visit-plan', 'qrc-connect'].includes(viewId);
 }
 
 export function getDefaultRouteForRole(role: UserRole): '/' | '/field' {

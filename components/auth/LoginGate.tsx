@@ -43,6 +43,8 @@ export function LoginGate({ children, portalName, allowedRoles }: LoginGateProps
     authReady,
     authAuthorized,
     currentRole,
+    sessionNotice,
+    clearSessionNotice,
     signInGoogle,
     signInEmailPassword,
     claimPilotAdmin,
@@ -320,6 +322,25 @@ export function LoginGate({ children, portalName, allowedRoles }: LoginGateProps
                       : `Sign in with your authorized ${data.branding.companyName} account to continue.`}
                   </p>
                 </div>
+
+                {sessionNotice && !errorMsg && (
+                  <div
+                    role="alert"
+                    className="flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900"
+                  >
+                    <div className="flex items-start gap-2">
+                      <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
+                      <span>{sessionNotice}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={clearSessionNotice}
+                      className="text-[11px] font-semibold underline shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
 
                 {errorMsg && (
                   <div

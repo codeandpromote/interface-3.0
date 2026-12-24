@@ -10,7 +10,10 @@ export async function GET(req: NextRequest) {
   if (!session) {
     return NextResponse.json({ error: 'Authentication required.' }, { status: 401 });
   }
-  const snapshot = getWorkspaceSnapshot();
+  const snapshot = getWorkspaceSnapshot({
+    role: session.role,
+    warehouseId: session.warehouseId,
+  });
   return NextResponse.json(snapshot, {
     headers: { 'Cache-Control': 'no-store' },
   });
@@ -33,6 +36,7 @@ export async function PUT(req: NextRequest) {
   const updated = saveWorkspaceForUser({
     role: session.role,
     email: session.email,
+    warehouseId: session.warehouseId,
     state: body.state,
     baseVersion: typeof body.baseVersion === 'number' ? body.baseVersion : undefined,
   });

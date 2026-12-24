@@ -31,12 +31,58 @@ import { DEFAULT_SEED_DATA } from './seed-data';
 import { AppDataState, BrandingConfig, ChannelPartner, Employee, QrcTicket, UserRole } from './types';
 
 const LOCAL_STORAGE_KEY = 'interface_3_workspace_v1';
+const DEVICE_ID_KEY = 'interface_3_device_id';
 const PILOT_POLL_INTERVAL_MS = 4000;
 
 export interface PilotSessionUser {
   email: string;
   name: string;
   role: UserRole;
+  warehouseId?: string;
+  hasBoundDevice?: boolean;
+  boundDeviceLabel?: string;
+  boundAt?: string;
+}
+
+function getOrCreateClientDeviceInfo(): { deviceId: string; deviceLabel: string } {
+  if (typeof window === 'undefined') {
+    return { deviceId: 'server-side', deviceLabel: 'Server' };
+  }
+  let deviceId = '';
+  try {
+    deviceId = window.localStorage.getItem(DEVICE_ID_KEY) || '';
+    if (!deviceId || deviceId.length < 8) {
+      deviceId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      window.localStorage.setItem(DEVICE_ID_KEY, deviceId);
+    }
+  } catch {
+    deviceId = `dev-mem-${Math.random().toString(36).slice(2, 12)}`;
+  }
+  const ua = navigator.userAgent || '';
+  const browser = /Edg\//.test(ua)
+    ? 'Edge'
+    : /Chrome\//.test(ua)
+      ? 'Chrome'
+      : /Firefox\//.test(ua)
+        ? 'Firefox'
+        : /Safari\//.test(ua)
+          ? 'Safari'
+          : 'Browser';
+  const os = /Android/i.test(ua)
+    ? 'Android'
+    : /iPhone|iPad|iPod/i.test(ua)
+      ? 'iOS'
+      : /Windows/i.test(ua)
+        ? 'Windows'
+        : /Mac OS X/i.test(ua)
+          ? 'macOS'
+          : /Linux/i.test(ua)
+            ? 'Linux'
+            : 'Device';
+  return { deviceId, deviceLabel: `${browser} on ${os}` };
 }
 
 export type SyncStatus = 'live' | 'syncing' | 'local';
@@ -51,7 +97,10 @@ interface AppContextValue {
   authReady: boolean;
   authAuthorized: boolean;
   currentRole: UserRole;
+  currentWarehouseId: string | null;
   currentEmployee: Employee | null;
+  sessionNotice: string | null;
+  clearSessionNotice: () => void;
   isSyncing: boolean;
   syncStatus: SyncStatus;
   cloudConnected: boolean;
@@ -117,6 +166,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [cloudConnected, setCloudConnected] = useState(false);
   const [serverLive, setServerLive] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [activeEmployeeId, setActiveEmployeeId] = useState('emp-11'); // Default field rep preview: Pinaki Roy
   const [hydrated, setHydrated] = useState(false);
 
@@ -232,6 +282,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!res.ok) {
         if (res.status === 401) {
           setServerLive(false);
+          setPilotToken(null);
+          setPilotUser(null);
+          serverVersionRef.current = 0;
+          setSessionNotice('Your session has expired or this device was revoked by Admin. Please sign in again.');
         }
         return;
       }
@@ -299,6 +353,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             saveLocalCache(normalized);
           }
         } else {
+          if (res.status === 401) {
+            setPilotToken(null);
+            setPilotUser(null);
+            serverVersionRef.current = 0;
+            setSessionNotice('Your session has expired or this device was revoked by Admin. Please sign in again.');
+          }
           setServerLive(false);
           break;
         }
@@ -418,6 +478,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         : null,
     [data.employees, resolvedAuth.employeeId]
   );
+  const currentWarehouseId = useMemo(
+    () => (currentRole === 'warehouse' ? pilotUser?.warehouseId || currentEmployee?.assignedWarehouseId || null : null),
+    [currentRole, pilotUser?.warehouseId, currentEmployee?.assignedWarehouseId]
+  );
+  const clearSessionNotice = useCallback(() => setSessionNotice(null), []);
   const effectiveActiveEmployeeId =
     currentRole === 'admin' || !currentEmployee ? activeEmployeeId : currentEmployee.id;
 
@@ -775,11 +840,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const signInEmailPassword = useCallback(async (email: string, password: string) => {
     const cleanEmail = email.trim();
+    const deviceInfo = getOrCreateClientDeviceInfo();
+    setSessionNotice(null);
+    let pilotNetworkError = false;
     try {
       const res = await fetch('/api/pilot-auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail, password }),
+        body: JSON.stringify({
+          email: cleanEmail,
+          password,
+          deviceId: deviceInfo.deviceId,
+          deviceLabel: deviceInfo.deviceLabel,
+        }),
       });
       if (res.ok) {
         const body = (await res.json()) as { token: string; user: PilotSessionUser };
@@ -787,14 +860,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setPilotUser(body.user);
         return;
       }
-    } catch {
-      // Proceed to Firebase Auth fallback
+      if (res.status === 403 || res.status === 400) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Sign-in blocked for this device.');
+      }
+    } catch (err) {
+      if (err instanceof Error && !err.message.toLowerCase().includes('fetch')) {
+        throw err;
+      }
+      pilotNetworkError = true;
     }
     try {
       await signInWithEmailAndPassword(auth, cleanEmail, password);
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/operation-not-allowed') {
+      if (code === 'auth/operation-not-allowed' || !pilotNetworkError) {
         throw new Error('Invalid email or password.');
       }
       throw new Error(formatAuthError(err));
@@ -875,7 +955,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authReady,
       authAuthorized,
       currentRole,
+      currentWarehouseId,
       currentEmployee,
+      sessionNotice,
+      clearSessionNotice,
       isSyncing,
       syncStatus,
       cloudConnected,
@@ -908,7 +991,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authReady,
       authAuthorized,
       currentRole,
+      currentWarehouseId,
       currentEmployee,
+      sessionNotice,
+      clearSessionNotice,
       isSyncing,
       syncStatus,
       cloudConnected,

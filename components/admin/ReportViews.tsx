@@ -418,8 +418,10 @@ export function RouteDrawView() {
               {record ? record.employeeName : 'No route selected'}
             </p>
             {record?.autoCheckedOut && (
-              <p className="text-[11px] font-medium text-amber-200 mt-0.5">
-                Auto Checked Out at 12:00 AM IST
+              <p className={`text-[11px] font-medium mt-0.5 ${record.markedAbsentAutoCheckout ? 'text-red-300' : 'text-amber-200'}`}>
+                {record.markedAbsentAutoCheckout
+                  ? 'Auto Checked Out at 12:00 AM IST — Marked Absent (2 Wheeler)'
+                  : 'Auto Checked Out at 12:00 AM IST'}
               </p>
             )}
             <dl className="mt-2 grid grid-cols-3 gap-2 text-xs">
@@ -636,9 +638,11 @@ export function AttendanceDetailsView() {
                   <td className="py-2.5 px-2.5 font-mono tabular-nums">{a.startTime}</td>
                   <td className="py-2.5 px-2.5 font-mono tabular-nums">
                     <div>{a.endTime || 'On Duty'}</div>
-                    {a.autoCheckedOut && (
+                    {a.markedAbsentAutoCheckout ? (
+                      <span className="font-sans text-[10px] font-semibold text-red-700">Absent (2W Auto-closed)</span>
+                    ) : a.autoCheckedOut ? (
                       <span className="font-sans text-[10px] font-medium text-amber-700">Auto-closed 12 AM</span>
-                    )}
+                    ) : null}
                   </td>
                   <td className="py-2.5 px-2.5 text-slate-600 whitespace-nowrap">{a.vehicleType}</td>
                   <td className="py-2.5 px-2.5 text-right font-mono tabular-nums">
@@ -854,7 +858,7 @@ export function VisitDetailsView() {
         onExportCsv={() =>
           triggerCsvDownload(
             'visit-details.csv',
-            ['#', 'Employee', 'Position', 'Partner', 'Type', 'Date', 'Time', 'Visit Location', 'Est. MT', 'Notes'],
+            ['#', 'Employee', 'Position', 'Partner', 'Type', 'Date', 'Time', 'Visit Location', 'Distance (m)', 'Geofence Verified', 'Est. MT', 'Notes'],
             rows.map((v, i) => [
               i + 1,
               v.employeeName,
@@ -864,6 +868,8 @@ export function VisitDetailsView() {
               formatIndianDate(v.visitDate),
               v.visitTime,
               `https://www.google.com/maps?q=${v.lat},${v.lng}`,
+              v.distanceMeters ?? '',
+              v.geofenceVerified ? 'Yes (<=100m)' : 'No',
               v.tonnageEstimate,
               v.notes,
             ])
@@ -903,7 +909,7 @@ export function VisitDetailsView() {
               <th className="py-2.5 px-3 text-left font-medium">Type</th>
               <th className="py-2.5 px-3 text-left font-medium">Date</th>
               <th className="py-2.5 px-3 text-left font-medium">Time</th>
-              <th className="py-2.5 px-3 text-left font-medium">Location</th>
+              <th className="py-2.5 px-3 text-left font-medium">Location &amp; Geofence</th>
               <th className="py-2.5 px-3 text-right font-medium">Est. MT</th>
               <th className="py-2.5 px-3 text-left font-medium">Notes</th>
             </tr>
@@ -938,6 +944,11 @@ export function VisitDetailsView() {
                     >
                       View Map <ExternalLink className="h-3 w-3" />
                     </a>
+                    {typeof v.distanceMeters === 'number' && (
+                      <div className={`text-[10px] font-medium ${v.geofenceVerified ? 'text-emerald-700' : 'text-amber-700'}`}>
+                        {v.distanceMeters} m · {v.geofenceVerified ? 'Verified ≤100m' : 'Unverified'}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                     {v.tonnageEstimate || '—'}

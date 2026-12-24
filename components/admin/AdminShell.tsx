@@ -35,7 +35,9 @@ import {
 } from './MasterViews';
 import { ExpenseTypesView, HolidaysView, NoticesView } from './WorkplaceViews';
 import {
+  AllOrdersView,
   OrdersPipelineView,
+  PartialOrdersView,
   ProductsView,
   ProductTypesView,
   VisitPlanView,
@@ -66,7 +68,7 @@ interface NavGroup {
 }
 
 export function AdminShell() {
-  const { data, activeUserEmail, currentRole, logOutUser } = useAppData();
+  const { data, activeUserEmail, currentRole, currentWarehouseId, logOutUser } = useAppData();
   const { notify } = useToast();
   const [activeView, setActiveView] = useState('home');
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
@@ -111,14 +113,18 @@ export function AdminShell() {
         items: [
           { id: 'product-type', label: 'Product Type' },
           { id: 'product', label: 'Product' },
-          ...data.warehouses.map((w) => ({
-            id: `stock-${w.id}`,
-            label: `Stock ${w.name}`,
-          })),
+          ...data.warehouses
+            .filter((w) => currentRole !== 'warehouse' || !currentWarehouseId || w.id === currentWarehouseId)
+            .map((w) => ({
+              id: `stock-${w.id}`,
+              label: `Stock ${w.name}`,
+            })),
           { id: 'order', label: 'Order' },
           { id: 'confirmed-order', label: 'Confirmed Order' },
+          { id: 'partial-order', label: 'Partial Orders' },
           { id: 'loading-order', label: 'Loading Order' },
           { id: 'loaded-order', label: 'Loaded Order' },
+          { id: 'all-orders', label: 'All Orders' },
           { id: 'visit-purpose', label: 'Visit Purpose' },
           { id: 'visit-plan', label: 'Visit Plan' },
         ],
@@ -150,7 +156,7 @@ export function AdminShell() {
         ],
       },
     ],
-    [data.warehouses]
+    [data.warehouses, currentRole, currentWarehouseId]
   );
 
   const visibleNavGroups: NavGroup[] = useMemo(
@@ -219,8 +225,10 @@ export function AdminShell() {
     }
     if (effectiveView === 'order') return <OrdersPipelineView stage="order" />;
     if (effectiveView === 'confirmed-order') return <OrdersPipelineView stage="confirmed" />;
+    if (effectiveView === 'partial-order') return <PartialOrdersView />;
     if (effectiveView === 'loading-order') return <OrdersPipelineView stage="loading" />;
     if (effectiveView === 'loaded-order') return <OrdersPipelineView stage="loaded" />;
+    if (effectiveView === 'all-orders') return <AllOrdersView />;
     if (effectiveView === 'visit-purpose') return <VisitPurposesView />;
     if (effectiveView === 'visit-plan') return <VisitPlanView />;
     if (effectiveView === 'current-location') return <CurrentLocationView />;
@@ -407,6 +415,9 @@ export function AdminShell() {
             )}
             <span className="hidden lg:inline-block text-xs font-medium text-slate-500 px-1 whitespace-nowrap">
               {getRoleLabel(currentRole)}
+              {currentWarehouseId
+                ? ` · ${data.warehouses.find((w) => w.id === currentWarehouseId)?.name || currentWarehouseId}`
+                : ''}
             </span>
             <button
               type="button"

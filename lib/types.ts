@@ -89,6 +89,7 @@ export interface Employee {
   lastPingTime?: string;
   lastPingDate?: string;
   locationSource?: 'gps' | 'approx';
+  assignedWarehouseId?: string;
 }
 
 export interface StateEntity {
@@ -133,6 +134,8 @@ export interface ChannelPartner {
   landmark: string;
   addedOn: string;
   addedBy: string;
+  geoLat?: number;
+  geoLng?: number;
 }
 
 export interface Holiday {
@@ -201,6 +204,8 @@ export interface OrderDispatch {
   id: string;
   truckNumber: string;
   billNumber: string;
+  driverName?: string;
+  driverNumber?: string;
   loadingPosition: string;
   remarks: string;
   items: { productId: string; productName: string; typeName: string; uom: ProductUom; qty: number }[];
@@ -225,6 +230,10 @@ export interface OrderRecord {
   superlinksBundles: number;
   items: OrderItem[];
   dispatches: OrderDispatch[];
+  completionPct?: number;
+  autoClosedAt99?: boolean;
+  carriedForwardFromOrderIds?: string[];
+  carriedForwardToOrderId?: string;
 }
 
 export interface VisitPurpose {
@@ -280,6 +289,7 @@ export interface AttendanceRecord {
   endOdoImage: string;
   routePoints: RoutePoint[];
   autoCheckedOut?: boolean;
+  markedAbsentAutoCheckout?: boolean;
   locationSource?: 'gps' | 'approx';
 }
 
@@ -301,6 +311,8 @@ export interface VisitRecord {
   competitorNotes: string;
   tonnageEstimate: number;
   locationSource?: 'gps' | 'approx';
+  distanceMeters?: number;
+  geofenceVerified?: boolean;
 }
 
 export interface ExpenseRecord {

@@ -15,7 +15,7 @@ import { useAppData } from '@/lib/store';
 import { deriveDailyAttendance, formatIndianDate, roundNum } from '@/lib/domain';
 
 export function DashboardView({ onNavigate }: { onNavigate: (tab: string) => void }) {
-  const { data, todayIst, syncStatus, isSyncing, refreshWorkspace } = useAppData();
+  const { data, todayIst, syncStatus, isSyncing, refreshWorkspace, currentRole, currentWarehouseId } = useAppData();
   const [stockTypeFilter, setStockTypeFilter] = useState<'TATA TISCON' | 'TISCON SUPERLINKS'>('TATA TISCON');
   const [selectedDate, setSelectedDate] = useState<string>('');
   const activeDate = selectedDate || todayIst;
@@ -213,11 +213,15 @@ export function DashboardView({ onNavigate }: { onNavigate: (tab: string) => voi
 
         <button
           type="button"
-          onClick={() => onNavigate('stock-south')}
+          onClick={() => onNavigate(currentRole === 'warehouse' && currentWarehouseId ? `stock-${currentWarehouseId}` : `stock-${data.warehouses[0]?.id || 'south'}`)}
           className="text-left rounded-lg border border-slate-200 bg-white p-4 hover:border-slate-300 transition-colors"
         >
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Warehouse Stock</span>
+            <span>
+              {currentRole === 'warehouse' && currentWarehouseId
+                ? `${data.warehouses.find((w) => w.id === currentWarehouseId)?.name || 'Assigned Warehouse'} Stock`
+                : 'Warehouse Stock'}
+            </span>
             <Layers className="h-4 w-4 text-slate-500" />
           </div>
           <p className="mt-2 text-lg font-semibold text-slate-900 font-mono tabular-nums leading-tight">
@@ -273,7 +277,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (tab: string) => voi
             </button>
           </div>
           <div className="overflow-y-auto divide-y divide-slate-100">
-            {metrics.daily.rows.map(({ employee: emp, status, record, onDuty, autoCheckedOut }) => (
+            {metrics.daily.rows.map(({ employee: emp, status, record, onDuty, autoCheckedOut, markedAbsentAutoCheckout }) => (
               <div key={emp.id} className="flex items-center justify-between px-4 py-2 text-xs">
                 <div className="min-w-0 pr-2">
                   <p className="font-medium text-slate-800 truncate">{emp.name}</p>
@@ -290,9 +294,11 @@ export function DashboardView({ onNavigate }: { onNavigate: (tab: string) => voi
                   >
                     {status === 'Present' ? (onDuty ? 'On Duty' : 'Present') : 'Absent'}
                   </span>
-                  {autoCheckedOut && (
+                  {markedAbsentAutoCheckout ? (
+                    <p className="text-[10px] font-semibold text-red-700">2W Auto-closed (Absent)</p>
+                  ) : autoCheckedOut ? (
                     <p className="text-[10px] font-medium text-amber-700">Auto-closed 12 AM</p>
-                  )}
+                  ) : null}
                 </div>
               </div>
             ))}

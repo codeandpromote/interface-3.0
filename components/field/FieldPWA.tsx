@@ -3,10 +3,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
+  AlertTriangle,
   Calendar,
   Camera,
   CheckCircle2,
   ClipboardList,
+  History,
   Home,
   LayoutDashboard,
   LogOut,
@@ -15,18 +17,23 @@ import {
   Navigation,
   QrCode,
   Receipt,
+  RefreshCw,
   ShoppingCart,
+  Truck,
   UserPlus,
   X,
 } from 'lucide-react';
 import { useAppData } from '@/lib/store';
 import {
   calculateRouteDistanceKm,
+  checkPartnerGeofence,
+  computeOrderCompletionPct,
   computeOrderTotals,
   formatIndianDate,
   getIstTimeStr,
   getRoleLabel,
   validateIndianPhone,
+  VISIT_GEOFENCE_METERS,
 } from '@/lib/domain';
 import { ModeOfService, OrderItem, QrcTicket, VehicleType } from '@/lib/types';
 import { LoginGate } from '../auth/LoginGate';
@@ -80,8 +87,13 @@ export function FieldPWA() {
   const { data, todayIst, syncStatus, currentRole, logOutUser, activeEmployeeId, setActiveEmployeeId, updateState, getConfigValue } = useAppData();
   const { notify } = useToast();
   const [tab, setTab] = useState<FieldTab>('home');
+  const [visitSubTab, setVisitSubTab] = useState<'checkin' | 'history' | 'plan'>('checkin');
+  const [orderSubTab, setOrderSubTab] = useState<'place' | 'history'>('place');
   const [moreSection, setMoreSection] = useState<'menu' | 'partner' | 'expense' | 'notices'>('menu');
   const [liveTracking, setLiveTracking] = useState(false);
+  const [liveGps, setLiveGps] = useState<{ lat: number; lng: number; accuracy?: number; checkedAt: string } | null>(null);
+  const [gpsChecking, setGpsChecking] = useState(false);
+  const [gpsError, setGpsError] = useState('');
   const watchIdRef = useRef<number | null>(null);
   const lastPingMsRef = useRef<number>(0);
 
@@ -108,11 +120,69 @@ export function FieldPWA() {
   );
   const recentAutoClosed = useMemo(
     () =>
-      data.attendance.find(
-        (a) => a.employeeId === employee?.id && a.autoCheckedOut && a.date < today
-      ) || null,
+      data.attendance
+        .filter((a) => a.employeeId === employee?.id && a.autoCheckedOut && a.date < today)
+        .sort((a, b) => b.date.localeCompare(a.date))[0] || null,
     [data.attendance, employee, today]
   );
+
+  const refreshVisitGps = React.useCallback(async (): Promise<{ lat: number; lng: number; accuracy?: number } | null> => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsError('Device GPS is not supported in this browser.');
+      return null;
+    }
+    setGpsChecking(true);
+    setGpsError('');
+    try {
+      const coords = await new Promise<{ lat: number; lng: number; accuracy?: number }>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) =>
+            resolve({
+              lat: pos.coords.latitude,
+              lng: pos.coords.longitude,
+              accuracy: pos.coords.accuracy,
+            }),
+          (err) => reject(err),
+          { enableHighAccuracy: true, timeout: 8000, maximumAge: 5000 }
+        );
+      });
+      setLiveGps({ ...coords, checkedAt: getCurrentTimeStr() });
+      return coords;
+    } catch {
+      setLiveGps(null);
+      setGpsError('Unable to read live GPS. Allow location permission to verify the 100 m check-in zone.');
+      return null;
+    } finally {
+      setGpsChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'visits' || visitSubTab !== 'checkin') return;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+    let cancelled = false;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        if (cancelled) return;
+        setGpsError('');
+        setLiveGps({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: pos.coords.accuracy,
+          checkedAt: getCurrentTimeStr(),
+        });
+      },
+      () => {
+        if (cancelled) return;
+        setLiveGps(null);
+        setGpsError('Unable to read live GPS. Allow location permission to verify the 100 m check-in zone.');
+      },
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 5000 }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, visitSubTab]);
 
   // Clean up watchPosition on unmount or shift end
   useEffect(() => {
@@ -292,6 +362,47 @@ export function FieldPWA() {
     [data.visitPlans, employee]
   );
 
+  const myVisitsHistory = useMemo(
+    () =>
+      data.visits
+        .filter((v) => v.employeeId === employee?.id)
+        .sort((a, b) => {
+          const dateCmp = (b.visitDate || '').localeCompare(a.visitDate || '');
+          if (dateCmp !== 0) return dateCmp;
+          return (b.visitTime || '').localeCompare(a.visitTime || '');
+        }),
+    [data.visits, employee]
+  );
+
+  const myOrdersHistory = useMemo(
+    () =>
+      data.orders
+        .filter((o) => o.placedById === employee?.id)
+        .sort((a, b) => {
+          const dateCmp = (b.orderDate || '').localeCompare(a.orderDate || '');
+          if (dateCmp !== 0) return dateCmp;
+          return b.id.localeCompare(a.id);
+        }),
+    [data.orders, employee]
+  );
+
+  const selectedVisitPartner = useMemo(
+    () => data.channelPartners.find((p) => p.id === visitPartnerId) || null,
+    [data.channelPartners, visitPartnerId]
+  );
+
+  const visitGeofence = useMemo(
+    () =>
+      checkPartnerGeofence(
+        liveGps?.lat ?? null,
+        liveGps?.lng ?? null,
+        selectedVisitPartner?.geoLat,
+        selectedVisitPartner?.geoLng,
+        VISIT_GEOFENCE_METERS
+      ),
+    [liveGps, selectedVisitPartner]
+  );
+
   const handleOdoPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -425,7 +536,22 @@ export function FieldPWA() {
     }
     setLocBusy(true);
     try {
-      const coords = await getDeviceCoords(employee.geoLat || 22.65, employee.geoLng || 88.45);
+      const coords = await refreshVisitGps();
+      if (!coords) {
+        notify('Live GPS is required to verify you are within 100 m of the partner.', 'error');
+        return;
+      }
+      const geo = checkPartnerGeofence(
+        coords.lat,
+        coords.lng,
+        partner.geoLat,
+        partner.geoLng,
+        VISIT_GEOFENCE_METERS
+      );
+      if (!geo.allowed) {
+        notify(geo.reason || 'Outside 100 m check-in zone. Visit cannot be marked.', 'error');
+        return;
+      }
       const timeStr = getCurrentTimeStr();
       updateState((prev) => {
         const nextVisits = [
@@ -446,7 +572,9 @@ export function FieldPWA() {
             stockNotes: '',
             competitorNotes: '',
             tonnageEstimate: Number(tonnageEst) || 0,
-            locationSource: coords.source,
+            locationSource: 'gps' as const,
+            distanceMeters: geo.distanceMeters ?? 0,
+            geofenceVerified: true,
           },
           ...prev.visits,
         ];
@@ -467,7 +595,7 @@ export function FieldPWA() {
           partnerName: partner.name,
           partnerType: partner.typeName,
           phone: partner.phone,
-          source: coords.source,
+          source: 'gps' as const,
         };
 
         const nextAttendance = hasTodayAtt
@@ -488,7 +616,7 @@ export function FieldPWA() {
                 lastPingLng: coords.lng,
                 lastPingTime: timeStr,
                 lastPingDate: today,
-                locationSource: coords.source,
+                locationSource: 'gps' as const,
               }
             : em
         );
@@ -497,7 +625,7 @@ export function FieldPWA() {
       });
       setVisitNotes('');
       setTonnageEst('');
-      notify(`Check-in logged at ${partner.name}.`);
+      notify(`Verified visit logged at ${partner.name} (${geo.distanceMeters ?? 0} m away).`);
     } finally {
       setLocBusy(false);
     }
@@ -560,51 +688,63 @@ export function FieldPWA() {
     notify(`Order sent to Admin (${totals.tmtWeightMt} MT, ${totals.superlinksBundles} Bundles).`);
   };
 
-  const handleAddPartner = (e: React.FormEvent) => {
+  const handleAddPartner = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!employee) return;
     if (!npName.trim() || !validateIndianPhone(npPhone)) {
       notify('Enter partner name and valid 10-digit mobile number.', 'error');
       return;
     }
-    const pType = data.partnerTypes.find((t) => t.id === npTypeId);
-    const dist = data.districts.find((d) => d.id === npDistrictId);
-    const defaultCat = getConfigValue('DEFAULT_PARTNER_CATEGORY', 'Proposed') === 'Verified' ? 'Verified' : 'Proposed';
-    const code = `${npName.replace(/[^A-Za-z]/g, '').slice(0, 3).toUpperCase()}${Math.floor(100 + Math.random() * 899)}`;
-    updateState((prev) => ({
-      ...prev,
-      channelPartners: [
-        {
-          id: `cp-${Date.now().toString(36)}`,
-          name: npName.trim(),
-          code,
-          typeId: pType?.id || '',
-          typeName: pType?.name || 'IHB',
-          category: defaultCat,
-          assignedEmployeeIds: [employee.id],
-          assignedLabels: [`${employee.positionName} (${employee.name})`],
-          proprietorName: npProp.trim() || npName.trim(),
-          phone: npPhone.trim(),
-          altPhone: '',
-          districtId: dist?.id || '',
-          districtName: dist?.name || '',
-          block: npBlock.trim(),
-          address: npBlock.trim(),
-          city: npBlock.trim(),
-          pinCode: '',
-          landmark: '',
-          addedOn: today,
-          addedBy: employee.name,
-        },
-        ...prev.channelPartners,
-      ],
-    }));
-    setNpName('');
-    setNpProp('');
-    setNpPhone('');
-    setNpBlock('');
-    setMoreSection('menu');
-    notify(`Proposed partner submitted (${code}).`);
+    setLocBusy(true);
+    try {
+      const gpsCoords = await refreshVisitGps();
+      const pType = data.partnerTypes.find((t) => t.id === npTypeId);
+      const dist = data.districts.find((d) => d.id === npDistrictId);
+      const defaultCat = getConfigValue('DEFAULT_PARTNER_CATEGORY', 'Proposed') === 'Verified' ? 'Verified' : 'Proposed';
+      const code = `${npName.replace(/[^A-Za-z]/g, '').slice(0, 3).toUpperCase()}${Math.floor(100 + Math.random() * 899)}`;
+      updateState((prev) => ({
+        ...prev,
+        channelPartners: [
+          {
+            id: `cp-${Date.now().toString(36)}`,
+            name: npName.trim(),
+            code,
+            typeId: pType?.id || '',
+            typeName: pType?.name || 'IHB',
+            category: defaultCat,
+            assignedEmployeeIds: [employee.id],
+            assignedLabels: [`${employee.positionName} (${employee.name})`],
+            proprietorName: npProp.trim() || npName.trim(),
+            phone: npPhone.trim(),
+            altPhone: '',
+            districtId: dist?.id || '',
+            districtName: dist?.name || '',
+            block: npBlock.trim(),
+            address: npBlock.trim(),
+            city: npBlock.trim(),
+            pinCode: '',
+            landmark: '',
+            addedOn: today,
+            addedBy: employee.name,
+            geoLat: gpsCoords ? Number(gpsCoords.lat.toFixed(6)) : undefined,
+            geoLng: gpsCoords ? Number(gpsCoords.lng.toFixed(6)) : undefined,
+          },
+          ...prev.channelPartners,
+        ],
+      }));
+      setNpName('');
+      setNpProp('');
+      setNpPhone('');
+      setNpBlock('');
+      setMoreSection('menu');
+      notify(
+        gpsCoords
+          ? `Proposed partner submitted (${code}) with GPS pinned.`
+          : `Proposed partner submitted (${code}). Admin can pin GPS later.`
+      );
+    } finally {
+      setLocBusy(false);
+    }
   };
 
   const handleAddExpense = (e: React.FormEvent) => {
@@ -748,8 +888,28 @@ export function FieldPWA() {
               </div>
 
               {recentAutoClosed && !todayAtt && (
-                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
-                  Your shift on {formatIndianDate(recentAutoClosed.date)} was automatically checked out at 12:00 AM IST.
+                <div
+                  className={`rounded-lg border px-3 py-2 text-[11px] flex items-start gap-2 ${
+                    recentAutoClosed.markedAbsentAutoCheckout
+                      ? 'border-red-200 bg-red-50 text-red-900'
+                      : 'border-amber-200 bg-amber-50 text-amber-900'
+                  }`}
+                >
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    {recentAutoClosed.markedAbsentAutoCheckout
+                      ? `Your 2-Wheeler shift on ${formatIndianDate(recentAutoClosed.date)} was not manually ended before 12:00 AM IST, so it was marked Absent.`
+                      : `Your shift on ${formatIndianDate(recentAutoClosed.date)} was automatically checked out at 12:00 AM IST.`}
+                  </span>
+                </div>
+              )}
+
+              {todayAtt && !todayAtt.endTime && todayAtt.vehicleType === '2 Wheeler Vehicle' && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950 flex items-start gap-2">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-700" />
+                  <span>
+                    <strong>2-Wheeler Policy:</strong> Manually end your duty before 12:00 AM IST. If auto check-out closes this shift, you will be marked <strong>Absent</strong> for today.
+                  </span>
                 </div>
               )}
 
@@ -806,18 +966,25 @@ export function FieldPWA() {
               {canUse('Attendance & Odometer') && (!todayAtt || !todayAtt.endTime) && (
                 <div className="space-y-3 pt-1">
                   {!todayAtt && (
-                    <label className="block text-xs font-medium text-slate-700 space-y-1">
-                      <span>Vehicle Type</span>
-                      <select
-                        value={vehicleType}
-                        onChange={(e) => setVehicleType(e.target.value as VehicleType)}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm min-h-[44px]"
-                      >
-                        <option value="2 Wheeler Vehicle">2 Wheeler Vehicle</option>
-                        <option value="4 Wheeler Vehicle">4 Wheeler Vehicle</option>
-                        <option value="Public Transit">Public Transit</option>
-                      </select>
-                    </label>
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-700 space-y-1">
+                        <span>Vehicle Type</span>
+                        <select
+                          value={vehicleType}
+                          onChange={(e) => setVehicleType(e.target.value as VehicleType)}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm min-h-[44px]"
+                        >
+                          <option value="2 Wheeler Vehicle">2 Wheeler Vehicle</option>
+                          <option value="4 Wheeler Vehicle">4 Wheeler Vehicle</option>
+                          <option value="Public Transit">Public Transit</option>
+                        </select>
+                      </label>
+                      {vehicleType === '2 Wheeler Vehicle' && (
+                        <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+                          2-Wheeler shifts must be manually ended before 12:00 AM IST or they are auto-marked Absent.
+                        </p>
+                      )}
+                    </div>
                   )}
 
                   <label className="block text-xs font-medium text-slate-700 space-y-1">
@@ -868,7 +1035,36 @@ export function FieldPWA() {
             <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
-                onClick={() => setTab('visits')}
+                onClick={() => {
+                  setTab('visits');
+                  setVisitSubTab('history');
+                }}
+                className="rounded-xl border border-slate-200 bg-white p-3.5 text-left"
+              >
+                <p className="text-xs text-slate-500">My Past Visits</p>
+                <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900">
+                  {myVisitsHistory.length}
+                </p>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('orders');
+                  setOrderSubTab('history');
+                }}
+                className="rounded-xl border border-slate-200 bg-white p-3.5 text-left"
+              >
+                <p className="text-xs text-slate-500">My Past Orders</p>
+                <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900">
+                  {myOrdersHistory.length}
+                </p>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('visits');
+                  setVisitSubTab('plan');
+                }}
                 className="rounded-xl border border-slate-200 bg-white p-3.5 text-left"
               >
                 <p className="text-xs text-slate-500">Planned Visits</p>
@@ -890,166 +1086,427 @@ export function FieldPWA() {
           </div>
         )}
 
-        {/* VISITS: Plan & Dealer Check-In */}
+        {/* VISITS: Check-In (100m Geofence), My Past Visits & Plan */}
         {tab === 'visits' && (
           <div className="space-y-4">
-            <form onSubmit={handleCheckIn} className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-              <h1 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-                <MapPin className="h-4 w-4 text-slate-500" />
-                Dealer / Site Check-In
-              </h1>
-              <label className="block text-xs font-medium text-slate-700 space-y-1">
-                <span>Channel Partner *</span>
-                <select
-                  value={visitPartnerId}
-                  onChange={(e) => setVisitPartnerId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm min-h-[44px]"
+            <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-slate-200 bg-white p-1">
+              {[
+                { id: 'checkin', label: 'Check-In' },
+                { id: 'history', label: `My Visits (${myVisitsHistory.length})` },
+                { id: 'plan', label: `My Plan (${myPlans.length})` },
+              ].map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setVisitSubTab(s.id as 'checkin' | 'history' | 'plan')}
+                  className={`rounded-lg py-2 text-[11px] font-semibold transition-colors ${
+                    visitSubTab === s.id
+                      ? 'brand-bg text-white'
+                      : 'text-slate-600 hover:bg-slate-50'
+                  }`}
                 >
-                  {data.channelPartners.map((cp) => (
-                    <option key={cp.id} value={cp.id}>
-                      {cp.name} ({cp.typeName})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="block text-xs font-medium text-slate-700 space-y-1">
-                  <span>Purpose</span>
-                  <select
-                    value={visitPurpose}
-                    onChange={(e) => setVisitPurpose(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2.5 text-xs min-h-[44px]"
+                  {s.label}
+                </button>
+              ))}
+            </div>
+
+            {visitSubTab === 'checkin' && (
+              <form onSubmit={handleCheckIn} className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h1 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                    <MapPin className="h-4 w-4 text-slate-500" />
+                    Dealer / Site Check-In
+                  </h1>
+                  <button
+                    type="button"
+                    disabled={gpsChecking}
+                    onClick={() => void refreshVisitGps()}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60"
                   >
-                    {data.visitPurposes.map((vp) => (
-                      <option key={vp.id} value={vp.name}>
-                        {vp.name}
+                    <RefreshCw className={`h-3 w-3 ${gpsChecking ? 'animate-spin' : ''}`} />
+                    {gpsChecking ? 'Checking...' : 'Refresh GPS'}
+                  </button>
+                </div>
+
+                <label className="block text-xs font-medium text-slate-700 space-y-1">
+                  <span>Channel Partner *</span>
+                  <select
+                    value={visitPartnerId}
+                    onChange={(e) => setVisitPartnerId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm min-h-[44px]"
+                  >
+                    {data.channelPartners.map((cp) => (
+                      <option key={cp.id} value={cp.id}>
+                        {cp.name} ({cp.typeName})
                       </option>
                     ))}
                   </select>
                 </label>
+
+                {/* 100 m Geofence Verification Status */}
+                <div
+                  className={`rounded-lg border px-3 py-2.5 text-xs space-y-1 ${
+                    visitGeofence.allowed
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : !visitGeofence.hasPartnerCoords || gpsError
+                        ? 'border-amber-200 bg-amber-50 text-amber-950'
+                        : 'border-red-200 bg-red-50 text-red-900'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 font-semibold">
+                    <span className="inline-flex items-center gap-1.5">
+                      {visitGeofence.allowed ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
+                      ) : (
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                      )}
+                      {visitGeofence.allowed
+                        ? `Inside ${VISIT_GEOFENCE_METERS} m check-in zone`
+                        : !visitGeofence.hasPartnerCoords
+                          ? 'Partner GPS Not Pinned'
+                          : gpsError
+                            ? 'Live GPS Required'
+                            : gpsChecking && !liveGps
+                              ? 'Reading GPS distance...'
+                              : `Outside ${VISIT_GEOFENCE_METERS} m zone — Blocked`}
+                    </span>
+                    {visitGeofence.distanceMeters !== null && (
+                      <span className="font-mono tabular-nums">
+                        {visitGeofence.distanceMeters >= 1000
+                          ? `${(visitGeofence.distanceMeters / 1000).toFixed(2)} km`
+                          : `${visitGeofence.distanceMeters} m`}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-relaxed">
+                    {visitGeofence.allowed
+                      ? `Verified ${visitGeofence.distanceMeters} m from ${selectedVisitPartner?.name || 'partner'} (limit ${VISIT_GEOFENCE_METERS} m).`
+                      : gpsError || visitGeofence.reason}
+                  </p>
+                  {liveGps && (
+                    <p className="text-[10px] opacity-80 font-mono">
+                      GPS updated {liveGps.checkedAt.slice(0, 5)}
+                      {typeof liveGps.accuracy === 'number' ? ` · ±${Math.round(liveGps.accuracy)} m accuracy` : ''}
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="block text-xs font-medium text-slate-700 space-y-1">
+                    <span>Purpose</span>
+                    <select
+                      value={visitPurpose}
+                      onChange={(e) => setVisitPurpose(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2.5 text-xs min-h-[44px]"
+                    >
+                      {data.visitPurposes.map((vp) => (
+                        <option key={vp.id} value={vp.name}>
+                          {vp.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block text-xs font-medium text-slate-700 space-y-1">
+                    <span>Est. Tonnage (MT)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      placeholder="e.g. 5"
+                      value={tonnageEst}
+                      onChange={(e) => setTonnageEst(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-mono min-h-[44px]"
+                    />
+                  </label>
+                </div>
                 <label className="block text-xs font-medium text-slate-700 space-y-1">
-                  <span>Est. Tonnage (MT)</span>
-                  <input
-                    type="number"
-                    step="0.1"
-                    placeholder="e.g. 5"
-                    value={tonnageEst}
-                    onChange={(e) => setTonnageEst(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-mono min-h-[44px]"
+                  <span>Discussion Notes</span>
+                  <textarea
+                    rows={2}
+                    placeholder="Stock feedback, pricing, or requirement..."
+                    value={visitNotes}
+                    onChange={(e) => setVisitNotes(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
                 </label>
-              </div>
-              <label className="block text-xs font-medium text-slate-700 space-y-1">
-                <span>Discussion Notes</span>
-                <textarea
-                  rows={2}
-                  placeholder="Stock feedback, pricing, or requirement..."
-                  value={visitNotes}
-                  onChange={(e) => setVisitNotes(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-              </label>
-              <button
-                type="submit"
-                disabled={locBusy}
-                className="w-full rounded-lg brand-bg py-3 text-sm font-semibold text-white min-h-[46px]"
-              >
-                {locBusy ? 'Logging GPS Check-In...' : 'Log Visit Check-In'}
-              </button>
-            </form>
+                <button
+                  type="submit"
+                  disabled={locBusy || gpsChecking || !visitGeofence.allowed}
+                  className="w-full rounded-lg brand-bg py-3 text-sm font-semibold text-white min-h-[46px] disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {locBusy
+                    ? 'Verifying 100 m GPS...'
+                    : !visitGeofence.allowed
+                      ? `Move Within ${VISIT_GEOFENCE_METERS} m to Mark Visit`
+                      : 'Log Verified Visit Check-In'}
+                </button>
+              </form>
+            )}
 
-            <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800">
-                My Visit Plan ({myPlans.length})
-              </div>
-              <div className="divide-y divide-slate-100">
-                {myPlans.length === 0 ? (
-                  <p className="p-4 text-xs text-slate-500">No planned visits assigned yet.</p>
-                ) : (
-                  myPlans.map((vp) => (
-                    <div key={vp.id} className="px-4 py-3 flex items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <p className="font-semibold text-slate-900 truncate">{vp.partnerName}</p>
-                        <p className="text-slate-500">
-                          {formatIndianDate(vp.planDate)} · {vp.purposeName}
-                        </p>
+            {visitSubTab === 'history' && (
+              <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-800">
+                  <span className="inline-flex items-center gap-1.5">
+                    <History className="h-3.5 w-3.5 text-slate-500" />
+                    My Past Visits
+                  </span>
+                  <span className="font-mono text-slate-500">{myVisitsHistory.length}</span>
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {myVisitsHistory.length === 0 ? (
+                    <p className="p-5 text-center text-xs text-slate-500">No visits logged yet.</p>
+                  ) : (
+                    myVisitsHistory.map((v) => (
+                      <div key={v.id} className="p-3.5 space-y-1.5 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 truncate">{v.partnerName}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {formatIndianDate(v.visitDate)} · {(v.visitTime || '').slice(0, 5)} · {v.purposeName}
+                            </p>
+                          </div>
+                          {v.geofenceVerified ? (
+                            <span className="shrink-0 text-[11px] font-semibold text-emerald-700 font-mono">
+                              ✓ {typeof v.distanceMeters === 'number' ? `${v.distanceMeters} m` : '≤100m'}
+                            </span>
+                          ) : typeof v.distanceMeters === 'number' ? (
+                            <span className="shrink-0 text-[11px] font-medium text-amber-700 font-mono">
+                              {v.distanceMeters} m
+                            </span>
+                          ) : (
+                            <span className="shrink-0 text-[11px] text-slate-400">Logged</span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600">
+                          <span>Type: {v.partnerType}</span>
+                          {v.tonnageEstimate > 0 && (
+                            <span className="font-mono">Est: {v.tonnageEstimate} MT</span>
+                          )}
+                        </div>
+                        {v.notes && <p className="text-[11px] text-slate-600 bg-slate-50 rounded px-2 py-1">{v.notes}</p>}
                       </div>
-                      <span
-                        className={`font-semibold shrink-0 ${
-                          vp.status === 'Completed' ? 'text-emerald-700' : 'text-amber-700'
-                        }`}
-                      >
-                        {vp.status}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </section>
+                    ))
+                  )}
+                </div>
+              </section>
+            )}
+
+            {visitSubTab === 'plan' && (
+              <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800">
+                  My Visit Plan ({myPlans.length})
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {myPlans.length === 0 ? (
+                    <p className="p-4 text-xs text-slate-500">No planned visits assigned yet.</p>
+                  ) : (
+                    myPlans.map((vp) => (
+                      <div key={vp.id} className="px-4 py-3 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900 truncate">{vp.partnerName}</p>
+                          <p className="text-slate-500">
+                            {formatIndianDate(vp.planDate)} · {vp.purposeName}
+                          </p>
+                        </div>
+                        <span
+                          className={`font-semibold shrink-0 ${
+                            vp.status === 'Completed' ? 'text-emerald-700' : 'text-amber-700'
+                          }`}
+                        >
+                          {vp.status}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            )}
           </div>
         )}
 
-        {/* ORDERS: TMT + Superlinks Order Builder */}
+        {/* ORDERS: Place Order + My Order History */}
         {tab === 'orders' && (
-          <form onSubmit={handlePlaceOrder} className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-            <h1 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-              <ShoppingCart className="h-4 w-4 text-slate-500" />
-              Place Dealer Order
-            </h1>
-            <label className="block text-xs font-medium text-slate-700 space-y-1">
-              <span>Channel Partner *</span>
-              <select
-                value={orderPartnerId}
-                onChange={(e) => setOrderPartnerId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-8 py-2.5 text-sm truncate min-h-[44px]"
-              >
-                {data.channelPartners.map((cp) => (
-                  <option key={cp.id} value={cp.id}>
-                    {cp.name} ({cp.code})
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-[320px] overflow-y-auto">
-              {data.products.map((p) => (
-                <div key={p.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
-                  <div className="min-w-0">
-                    <p className="font-semibold text-slate-900 truncate">{p.name}</p>
-                    <p className="text-[11px] text-slate-500">
-                      {p.typeName} ({p.uom})
-                    </p>
-                  </div>
-                  <input
-                    type="number"
-                    step={p.uom === 'MT' ? '0.1' : '1'}
-                    min="0"
-                    placeholder="0"
-                    value={orderLines[p.id] || ''}
-                    onChange={(e) => setOrderLines({ ...orderLines, [p.id]: e.target.value })}
-                    className="w-20 rounded-md border border-slate-300 px-2 py-1.5 text-right font-mono text-sm min-h-[38px]"
-                  />
-                </div>
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 bg-white p-1">
+              {[
+                { id: 'place', label: 'Place Order' },
+                { id: 'history', label: `My History (${myOrdersHistory.length})` },
+              ].map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setOrderSubTab(s.id as 'place' | 'history')}
+                  className={`rounded-lg py-2 text-xs font-semibold transition-colors ${
+                    orderSubTab === s.id
+                      ? 'brand-bg text-white'
+                      : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {s.label}
+                </button>
               ))}
             </div>
 
-            <label className="block text-xs font-medium text-slate-700 space-y-1">
-              <span>Remarks</span>
-              <input
-                placeholder="Urgency or delivery preference..."
-                value={orderRemarks}
-                onChange={(e) => setOrderRemarks(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm min-h-[42px]"
-              />
-            </label>
+            {orderSubTab === 'place' && (
+              <form onSubmit={handlePlaceOrder} className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                <h1 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <ShoppingCart className="h-4 w-4 text-slate-500" />
+                  Place Dealer Order
+                </h1>
+                <label className="block text-xs font-medium text-slate-700 space-y-1">
+                  <span>Channel Partner *</span>
+                  <select
+                    value={orderPartnerId}
+                    onChange={(e) => setOrderPartnerId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-8 py-2.5 text-sm truncate min-h-[44px]"
+                  >
+                    {data.channelPartners.map((cp) => (
+                      <option key={cp.id} value={cp.id}>
+                        {cp.name} ({cp.code})
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-            <button
-              type="submit"
-              className="w-full rounded-lg brand-bg py-3 text-sm font-semibold text-white min-h-[46px]"
-            >
-              Submit Order to Admin
-            </button>
-          </form>
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-[320px] overflow-y-auto">
+                  {data.products.map((p) => (
+                    <div key={p.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">{p.name}</p>
+                        <p className="text-[11px] text-slate-500">
+                          {p.typeName} ({p.uom})
+                        </p>
+                      </div>
+                      <input
+                        type="number"
+                        step={p.uom === 'MT' ? '0.1' : '1'}
+                        min="0"
+                        placeholder="0"
+                        value={orderLines[p.id] || ''}
+                        onChange={(e) => setOrderLines({ ...orderLines, [p.id]: e.target.value })}
+                        className="w-20 rounded-md border border-slate-300 px-2 py-1.5 text-right font-mono text-sm min-h-[38px]"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <label className="block text-xs font-medium text-slate-700 space-y-1">
+                  <span>Remarks</span>
+                  <input
+                    placeholder="Urgency or delivery preference..."
+                    value={orderRemarks}
+                    onChange={(e) => setOrderRemarks(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm min-h-[42px]"
+                  />
+                </label>
+
+                <button
+                  type="submit"
+                  className="w-full rounded-lg brand-bg py-3 text-sm font-semibold text-white min-h-[46px]"
+                >
+                  Submit Order to Admin
+                </button>
+              </form>
+            )}
+
+            {orderSubTab === 'history' && (
+              <section className="space-y-3">
+                {myOrdersHistory.length === 0 ? (
+                  <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-500">
+                    No orders placed yet.
+                  </div>
+                ) : (
+                  myOrdersHistory.map((o) => {
+                    const pct = typeof o.completionPct === 'number' ? o.completionPct : computeOrderCompletionPct(o.items);
+                    const statusClass =
+                      o.status === 'LOADED'
+                        ? 'text-emerald-700'
+                        : o.status === 'REJECTED' || o.status === 'CANCELLED'
+                          ? 'text-red-700'
+                          : o.status === 'PARTIAL LOADED' || o.status === 'PARTIAL LOADING'
+                            ? 'text-amber-700'
+                            : 'text-blue-700';
+                    return (
+                      <div key={o.id} className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-mono font-bold text-slate-900">{o.id}</p>
+                            <p className="font-semibold text-slate-800 truncate">{o.partnerName}</p>
+                            <p className="text-[11px] text-slate-500">{formatIndianDate(o.orderDate)}</p>
+                          </div>
+                          <span className={`text-[11px] font-bold shrink-0 ${statusClass}`}>
+                            {o.status}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-700 font-mono">
+                          <span>TMT: {o.tmtWeightMt} MT</span>
+                          <span>SL: {o.superlinksBundles} Bdl</span>
+                          {o.warehouseName && (
+                            <span className="font-sans text-slate-600">Warehouse: <strong>{o.warehouseName}</strong></span>
+                          )}
+                        </div>
+
+                        {(o.status === 'CONFIRMED' ||
+                          o.status === 'LOADING' ||
+                          o.status === 'PARTIAL LOADING' ||
+                          o.status === 'PARTIAL LOADED' ||
+                          o.status === 'LOADED') && (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-500">Dispatch completion</span>
+                              <span className="font-mono font-semibold text-slate-800">{pct.toFixed(0)}%</span>
+                            </div>
+                            <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className={`h-full ${pct >= 99 ? 'bg-emerald-600' : 'bg-amber-500'}`}
+                                style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {o.autoClosedAt99 && (
+                          <p className="text-[11px] text-emerald-700 font-medium">
+                            Auto-closed as completed (≥99% loaded)
+                          </p>
+                        )}
+                        {o.carriedForwardToOrderId && (
+                          <p className="text-[11px] text-blue-700 font-medium">
+                            Pending balance carried to {o.carriedForwardToOrderId}
+                          </p>
+                        )}
+
+                        {o.dispatches.length > 0 && (
+                          <div className="rounded-lg bg-slate-50 border border-slate-100 p-2 space-y-1">
+                            {o.dispatches.map((d) => (
+                              <div key={d.id} className="flex items-start justify-between gap-2 text-[11px]">
+                                <div className="flex items-start gap-1.5 min-w-0">
+                                  <Truck className="h-3.5 w-3.5 text-slate-400 shrink-0 mt-0.5" />
+                                  <div className="min-w-0">
+                                    <p className="font-mono font-semibold text-slate-800 truncate">{d.truckNumber}</p>
+                                    {(d.driverName || d.driverNumber) && (
+                                      <p className="text-slate-600 truncate">
+                                        {d.driverName || 'Driver'} {d.driverNumber ? `· ${d.driverNumber}` : ''}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                                <span className="font-mono text-slate-500 shrink-0">
+                                  {d.billNumber ? `Bill: ${d.billNumber}` : d.status}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {o.remarks && <p className="text-[11px] text-slate-600">{o.remarks}</p>}
+                      </div>
+                    );
+                  })
+                )}
+              </section>
+            )}
+          </div>
         )}
 
         {/* TICKETS: Assigned QR Connect Queue */}

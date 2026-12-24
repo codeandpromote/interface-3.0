@@ -6,13 +6,18 @@ import { useAppData } from '@/lib/store';
 import { OrderRecord, ProductUom, WarehouseStock } from '@/lib/types';
 import {
   applyLoadingTransition,
+  carryForwardPartialOrder,
   completeLoadedTransition,
+  computeOrderCompletionPct,
   confirmOrderTransition,
+  DateFilterPreset,
+  filterByDatePreset,
   formatIndianDate,
   rejectOrderTransition,
   roundNum,
   superlinksBundlesToMt,
   todayIsoDate,
+  updateDispatchDetails,
 } from '@/lib/domain';
 import { DataToolbar, triggerCsvDownload } from '../DataToolbar';
 import { useToast } from '../ToastProvider';
@@ -388,33 +393,51 @@ export function WarehouseStockView({ warehouseId }: { warehouseId: string }) {
 }
 
 export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | 'loading' | 'loaded' }) {
-  const { data, updateState } = useAppData();
+  const { data, updateState, currentRole, currentWarehouseId } = useAppData();
   const { notify } = useToast();
   const [selectedOrder, setSelectedOrder] = useState<OrderRecord | null>(null);
-  const [warehouseId, setWarehouseId] = useState(data.warehouses[0]?.id || 'south');
+  const [warehouseId, setWarehouseId] = useState(currentWarehouseId || data.warehouses[0]?.id || 'south');
   const [remarks, setRemarks] = useState('');
   const [truckNumber, setTruckNumber] = useState('');
+  const [driverName, setDriverName] = useState('');
+  const [driverNumber, setDriverNumber] = useState('');
   const [billNumber, setBillNumber] = useState('');
   const [loadingPosition, setLoadingPosition] = useState(data.loadingPositions[0] || 'Position 1');
   const [loadQtys, setLoadQtys] = useState<Record<string, number>>({});
   const [search, setSearch] = useState('');
 
+  const availableWarehouses = useMemo(
+    () =>
+      currentRole === 'warehouse' && currentWarehouseId
+        ? data.warehouses.filter((w) => w.id === currentWarehouseId)
+        : data.warehouses,
+    [data.warehouses, currentRole, currentWarehouseId]
+  );
+
   const filteredOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
     return data.orders.filter((o) => {
+      if (currentRole === 'warehouse' && currentWarehouseId && o.warehouseId !== currentWarehouseId) {
+        return false;
+      }
       const matchesStage =
         stage === 'order'
           ? o.status === 'ORDERED'
           : stage === 'confirmed'
-            ? o.status === 'CONFIRMED' || o.status === 'PARTIAL LOADING'
+            ? o.status === 'CONFIRMED' || o.status === 'PARTIAL LOADING' || o.status === 'PARTIAL LOADED'
             : stage === 'loading'
               ? o.dispatches.some((d) => d.status === 'LOADING')
               : o.status === 'LOADED' || o.status === 'PARTIAL LOADED' || o.dispatches.some((d) => d.status === 'LOADED');
       if (!matchesStage) return false;
       if (!q) return true;
-      return o.partnerName.toLowerCase().includes(q) || o.placedByName.toLowerCase().includes(q) || o.id.toLowerCase().includes(q);
+      return (
+        o.partnerName.toLowerCase().includes(q) ||
+        o.placedByName.toLowerCase().includes(q) ||
+        o.id.toLowerCase().includes(q) ||
+        (o.warehouseName || '').toLowerCase().includes(q)
+      );
     });
-  }, [data.orders, stage, search]);
+  }, [data.orders, stage, search, currentRole, currentWarehouseId]);
 
   const titleMap = {
     order: 'Order',
@@ -425,10 +448,12 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
 
   const openDetail = (order: OrderRecord) => {
     setSelectedOrder(order);
-    setWarehouseId(order.warehouseId || data.warehouses[0]?.id || 'south');
-    setRemarks(order.remarks || '');
+    setWarehouseId(order.warehouseId || currentWarehouseId || data.warehouses[0]?.id || 'south');
+    setRemarks(stage === 'confirmed' ? '' : order.remarks || '');
     const openDispatch = order.dispatches.find((d) => d.status === 'LOADING') || order.dispatches[order.dispatches.length - 1];
-    setTruckNumber(openDispatch?.truckNumber || '');
+    setTruckNumber(stage === 'confirmed' ? '' : openDispatch?.truckNumber || '');
+    setDriverName(stage === 'confirmed' ? '' : openDispatch?.driverName || '');
+    setDriverNumber(stage === 'confirmed' ? '' : openDispatch?.driverNumber || '');
     setBillNumber(openDispatch?.billNumber || '');
     setLoadingPosition(openDispatch?.loadingPosition || data.loadingPositions[0] || 'Position 1');
     const initial: Record<string, number> = {};
@@ -474,6 +499,8 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
     try {
       const result = applyLoadingTransition(selectedOrder, data.warehouseStocks, loadQtys, {
         truckNumber,
+        driverName,
+        driverNumber,
         loadingPosition,
         remarks,
       });
@@ -482,10 +509,37 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
         orders: prev.orders.map((o) => (o.id === result.updatedOrder.id ? result.updatedOrder : o)),
         warehouseStocks: result.updatedStocks,
       }));
-      notify(`Moved to ${result.updatedOrder.status} — warehouse stock updated.`);
+      notify(
+        result.autoClosedAt99
+          ? `Order reached 99%+ completion and auto-closed remaining balance. Stock updated.`
+          : `Moved to ${result.updatedOrder.status} — warehouse stock updated.`
+      );
       setSelectedOrder(null);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to start loading.', 'error');
+    }
+  };
+
+  const handleSaveDriverEdit = () => {
+    if (!selectedOrder) return;
+    const openDispatch = selectedOrder.dispatches.find((d) => d.status === 'LOADING');
+    if (!openDispatch) return;
+    try {
+      const next = updateDispatchDetails(selectedOrder, openDispatch.id, {
+        truckNumber,
+        driverName,
+        driverNumber,
+        loadingPosition,
+        remarks,
+      });
+      updateState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) => (o.id === next.id ? next : o)),
+      }));
+      notify('Loading dispatch details updated.');
+      setSelectedOrder(next);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to update dispatch details.', 'error');
     }
   };
 
@@ -506,12 +560,25 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
     const openDispatch = selectedOrder.dispatches.find((d) => d.status === 'LOADING');
     if (!openDispatch) return;
     try {
-      const next = completeLoadedTransition(selectedOrder, openDispatch.id, billNumber, remarks);
+      const next = completeLoadedTransition(
+        selectedOrder,
+        openDispatch.id,
+        billNumber,
+        remarks,
+        {
+          driverName: driverName.trim() || openDispatch.driverName,
+          driverNumber: driverNumber.trim() || openDispatch.driverNumber,
+        }
+      );
       updateState((prev) => ({
         ...prev,
         orders: prev.orders.map((o) => (o.id === next.id ? next : o)),
       }));
-      notify(`Order marked ${next.status} (Bill #${billNumber}).`);
+      notify(
+        next.autoClosedAt99
+          ? `Order completed & auto-closed at 99%+ (Bill #${billNumber}).`
+          : `Order marked ${next.status} (Bill #${billNumber}).`
+      );
       setSelectedOrder(null);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to mark loaded.', 'error');
@@ -523,6 +590,7 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
       stage === 'loading'
         ? selectedOrder.dispatches.find((d) => d.status === 'LOADING')
         : selectedOrder.dispatches[selectedOrder.dispatches.length - 1];
+    const pct = selectedOrder.completionPct ?? computeOrderCompletionPct(selectedOrder.items);
 
     return (
       <div className="space-y-4">
@@ -531,6 +599,8 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
             <h1 className="text-xl font-semibold text-slate-900">{titleMap[stage]} Details</h1>
             <p className="text-xs text-slate-500 font-mono">
               {selectedOrder.id} · {formatIndianDate(selectedOrder.orderDate)} · {selectedOrder.status}
+              {selectedOrder.warehouseName ? ` · ${selectedOrder.warehouseName}` : ''}
+              {pct > 0 ? ` · ${pct}% loaded` : ''}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -555,22 +625,34 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
               </>
             )}
             {stage === 'loading' && (
-              <button type="button" onClick={handleCompleteLoaded} className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800">
-                Mark Loaded
-              </button>
+              <>
+                <button type="button" onClick={handleSaveDriverEdit} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50">
+                  Save Dispatch Info
+                </button>
+                <button type="button" onClick={handleCompleteLoaded} className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800">
+                  Mark Loaded
+                </button>
+              </>
             )}
             <button type="button" onClick={() => setSelectedOrder(null)} className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700">
-              Cancel
+              Back
             </button>
           </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-7 rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-sm font-semibold text-slate-900">{selectedOrder.partnerName}</p>
-              <span className="text-xs text-slate-600">{selectedOrder.warehouseName || 'Warehouse unassigned'}</span>
+              <span className="text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded px-2 py-0.5">
+                {selectedOrder.warehouseName || 'Warehouse unassigned'}
+              </span>
             </div>
+            {selectedOrder.autoClosedAt99 && (
+              <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 font-medium">
+                Order completed — remaining &lt;1% balance auto-closed at 99%+ threshold.
+              </div>
+            )}
             <div className="overflow-x-auto bg-white rounded border border-slate-200">
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
@@ -637,9 +719,9 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
           <div className="lg:col-span-5 rounded-lg border border-slate-200 bg-white p-4 space-y-3">
             {stage === 'order' && (
               <label className="block text-xs font-medium text-slate-700 space-y-1">
-                <span>Warehouse *</span>
+                <span>Assign Warehouse *</span>
                 <select value={warehouseId} onChange={(e) => setWarehouseId(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
-                  {data.warehouses.map((w) => (
+                  {availableWarehouses.map((w) => (
                     <option key={w.id} value={w.id}>{w.name}</option>
                   ))}
                 </select>
@@ -652,12 +734,39 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
                   <span>Truck Number *</span>
                   <input
                     readOnly={stage === 'loaded'}
+                    required
                     value={truckNumber}
                     onChange={(e) => setTruckNumber(e.target.value)}
                     placeholder="e.g. WB 19F - 7644"
                     className={`w-full rounded-lg border px-3 py-2 text-sm font-mono ${stage === 'loaded' ? 'bg-slate-50 border-slate-200' : 'border-slate-300'}`}
                   />
                 </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block text-xs font-medium text-slate-700 space-y-1">
+                    <span>Driver Name *</span>
+                    <input
+                      readOnly={stage === 'loaded'}
+                      required
+                      value={driverName}
+                      onChange={(e) => setDriverName(e.target.value)}
+                      placeholder="Full name"
+                      className={`w-full rounded-lg border px-3 py-2 text-sm ${stage === 'loaded' ? 'bg-slate-50 border-slate-200' : 'border-slate-300'}`}
+                    />
+                  </label>
+                  <label className="block text-xs font-medium text-slate-700 space-y-1">
+                    <span>Driver Number (10 digits) *</span>
+                    <input
+                      readOnly={stage === 'loaded'}
+                      required
+                      maxLength={10}
+                      value={driverNumber}
+                      onChange={(e) => setDriverNumber(e.target.value.replace(/\D/g, ''))}
+                      placeholder="e.g. 9830001122"
+                      className={`w-full rounded-lg border px-3 py-2 text-sm font-mono ${stage === 'loaded' ? 'bg-slate-50 border-slate-200' : 'border-slate-300'}`}
+                    />
+                  </label>
+                </div>
 
                 {(stage === 'loading' || stage === 'loaded') && (
                   <label className="block text-xs font-medium text-slate-700 space-y-1">
@@ -689,13 +798,13 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
             )}
 
             <label className="block text-xs font-medium text-slate-700 space-y-1">
-              <span>Remarks *</span>
+              <span>Remarks (Optional)</span>
               <textarea
                 readOnly={stage === 'loaded'}
-                rows={4}
+                rows={3}
                 value={remarks}
                 onChange={(e) => setRemarks(e.target.value)}
-                placeholder="Dispatch or confirmation remarks..."
+                placeholder="Optional dispatch or confirmation notes..."
                 className={`w-full rounded-lg border px-3 py-2 text-sm ${stage === 'loaded' ? 'bg-slate-50 border-slate-200' : 'border-slate-300'}`}
               />
             </label>
@@ -705,16 +814,35 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
     );
   }
 
+  const showWarehouseCol = stage === 'confirmed' || stage === 'loading' || stage === 'loaded';
+  const showDriverCol = stage === 'loading' || stage === 'loaded';
+
   return (
     <div className="space-y-4">
       <DataToolbar
         title={titleMap[stage]}
-        subtitle="Click any order row to inspect line items, assign warehouse, dispatch partial loads, or finalize billing"
+        subtitle="Click any order row to inspect line items, assign warehouse, enter driver details, dispatch partial loads, or finalize billing"
         onExportCsv={() =>
           triggerCsvDownload(
             `${stage}-orders.csv`,
-            ['#', 'Date', 'Channel Partner', 'Placed By', 'TMT (MT)', 'Superlinks (Bundles)', 'Status'],
-            filteredOrders.map((o, i) => [i + 1, formatIndianDate(o.orderDate), o.partnerName, o.placedByName, o.tmtWeightMt, o.superlinksBundles, o.status])
+            ['#', 'Order ID', 'Date', 'Channel Partner', 'Warehouse', 'Placed By', 'Driver Name', 'Driver Phone', 'TMT (MT)', 'Superlinks (Bundles)', 'Completion %', 'Status'],
+            filteredOrders.map((o, i) => {
+              const disp = o.dispatches[o.dispatches.length - 1];
+              return [
+                i + 1,
+                o.id,
+                formatIndianDate(o.orderDate),
+                o.partnerName,
+                o.warehouseName || 'Unassigned',
+                o.placedByName,
+                disp?.driverName || '',
+                disp?.driverNumber || '',
+                o.tmtWeightMt,
+                o.superlinksBundles,
+                `${o.completionPct ?? computeOrderCompletionPct(o.items)}%`,
+                o.status,
+              ];
+            })
           )
         }
       />
@@ -722,7 +850,7 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
       <input
         value={search}
         onChange={(e) => setSearch(e.target.value)}
-        placeholder="Search channel partner, employee, or order ID..."
+        placeholder="Search channel partner, warehouse, employee, or order ID..."
         className="no-print w-full max-w-sm rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
       />
 
@@ -733,11 +861,13 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
               <th className="py-2.5 px-3 text-left font-medium">#</th>
               <th className="py-2.5 px-3 text-left font-medium">Order Date</th>
               <th className="py-2.5 px-3 text-left font-medium">Channel Partner</th>
+              {showWarehouseCol && <th className="py-2.5 px-3 text-left font-medium">Warehouse</th>}
+              {showDriverCol && <th className="py-2.5 px-3 text-left font-medium">Driver</th>}
               <th className="py-2.5 px-3 text-center font-medium">Fresh</th>
               <th className="py-2.5 px-3 text-center font-medium">Updated</th>
               <th className="py-2.5 px-3 text-left font-medium">Placed By</th>
               <th className="py-2.5 px-3 text-right font-medium">TMT [MT]</th>
-              <th className="py-2.5 px-3 text-right font-medium">Superlinks [Bundles]</th>
+              <th className="py-2.5 px-3 text-right font-medium">Superlinks</th>
               <th className="py-2.5 px-3 text-left font-medium">Status</th>
               <th className="py-2.5 px-3 text-right font-medium">Action</th>
             </tr>
@@ -745,31 +875,605 @@ export function OrdersPipelineView({ stage }: { stage: 'order' | 'confirmed' | '
           <tbody className="divide-y divide-slate-100">
             {filteredOrders.length === 0 ? (
               <tr>
-                <td colSpan={10} className="py-8 text-center text-sm text-slate-500">
+                <td colSpan={10 + (showWarehouseCol ? 1 : 0) + (showDriverCol ? 1 : 0)} className="py-8 text-center text-sm text-slate-500">
                   No orders currently in the <strong>{titleMap[stage]}</strong> stage.
                 </td>
               </tr>
             ) : (
-              filteredOrders.map((o, i) => (
-                <tr key={o.id} onClick={() => openDetail(o)} className="hover:bg-slate-50 cursor-pointer">
-                  <td className="py-2.5 px-3 font-mono text-slate-500">{i + 1}.</td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700">{formatIndianDate(o.orderDate)}</td>
-                  <td className="py-2.5 px-3 font-medium text-blue-700 hover:underline">{o.partnerName}</td>
-                  <td className="py-2.5 px-3 text-center">
-                    {o.isFresh ? <CheckCircle2 className="h-4 w-4 text-emerald-600 mx-auto" /> : <XCircle className="h-4 w-4 text-slate-300 mx-auto" />}
-                  </td>
-                  <td className="py-2.5 px-3 text-center">
-                    {o.isUpdated ? <CheckCircle2 className="h-4 w-4 text-emerald-600 mx-auto" /> : <XCircle className="h-4 w-4 text-red-400 mx-auto" />}
-                  </td>
-                  <td className="py-2.5 px-3 text-slate-700">{o.placedByName}</td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums font-medium">{o.tmtWeightMt}</td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums">{o.superlinksBundles}</td>
-                  <td className="py-2.5 px-3 font-semibold text-slate-800">{o.status}</td>
-                  <td className="py-2.5 px-3 text-right">
-                    <Check className="h-4 w-4 text-slate-500 ml-auto" />
-                  </td>
-                </tr>
-              ))
+              filteredOrders.map((o, i) => {
+                const disp = o.dispatches[o.dispatches.length - 1];
+                return (
+                  <tr key={o.id} onClick={() => openDetail(o)} className="hover:bg-slate-50 cursor-pointer">
+                    <td className="py-2.5 px-3 font-mono text-slate-500">{i + 1}.</td>
+                    <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700 whitespace-nowrap">{formatIndianDate(o.orderDate)}</td>
+                    <td className="py-2.5 px-3 font-medium text-blue-700 hover:underline">
+                      <div>{o.partnerName}</div>
+                      <div className="text-[10px] font-mono text-slate-400">{o.id}</div>
+                    </td>
+                    {showWarehouseCol && (
+                      <td className="py-2.5 px-3 text-slate-800 font-medium whitespace-nowrap">
+                        {o.warehouseName || <span className="text-slate-400">Unassigned</span>}
+                      </td>
+                    )}
+                    {showDriverCol && (
+                      <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                        {disp?.driverName ? (
+                          <div>
+                            <div className="font-medium">{disp.driverName}</div>
+                            <div className="text-[10px] font-mono text-slate-500">{disp.driverNumber}</div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    )}
+                    <td className="py-2.5 px-3 text-center">
+                      {o.isFresh ? <CheckCircle2 className="h-4 w-4 text-emerald-600 mx-auto" /> : <XCircle className="h-4 w-4 text-slate-300 mx-auto" />}
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      {o.isUpdated ? <CheckCircle2 className="h-4 w-4 text-emerald-600 mx-auto" /> : <XCircle className="h-4 w-4 text-red-400 mx-auto" />}
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-700">{o.placedByName}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums font-medium">{o.tmtWeightMt}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{o.superlinksBundles}</td>
+                    <td className="py-2.5 px-3 font-semibold text-slate-800">
+                      <div>{o.status}</div>
+                      {o.autoClosedAt99 && (
+                        <div className="text-[10px] font-medium text-emerald-700">Completed (99%+ Auto)</div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      <Check className="h-4 w-4 text-slate-500 ml-auto" />
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function orderStatusClass(status: string): string {
+  switch (status) {
+    case 'LOADED':
+      return 'text-emerald-700';
+    case 'CONFIRMED':
+      return 'text-blue-700';
+    case 'PARTIAL LOADING':
+    case 'PARTIAL LOADED':
+    case 'LOADING':
+      return 'text-amber-700';
+    case 'REJECTED':
+    case 'CANCELLED':
+      return 'text-red-700';
+    default:
+      return 'text-slate-700';
+  }
+}
+
+export function PartialOrdersView() {
+  const { data, todayIst, updateState, currentRole, currentWarehouseId } = useAppData();
+  const { notify } = useToast();
+  const [preset, setPreset] = useState<DateFilterPreset>('all');
+  const [dayVal, setDayVal] = useState(todayIst);
+  const [monthVal, setMonthVal] = useState(todayIst.slice(0, 7));
+  const [fromDate, setFromDate] = useState('2026-01-01');
+  const [toDate, setToDate] = useState(todayIst);
+  const [showCompleted, setShowCompleted] = useState(true);
+  const [carryTargetMap, setCarryTargetMap] = useState<Record<string, string>>({});
+
+  const rows = useMemo(() => {
+    return data.orders.filter((o) => {
+      if (currentRole === 'warehouse' && currentWarehouseId && o.warehouseId !== currentWarehouseId) {
+        return false;
+      }
+      const isPartial =
+        o.status === 'PARTIAL LOADING' ||
+        o.status === 'PARTIAL LOADED' ||
+        o.items.some((i) => i.loadedQty > 0 && i.pendingQty > 0.0001);
+      const wasPartialResolved =
+        Boolean(o.autoClosedAt99) ||
+        Boolean(o.carriedForwardToOrderId) ||
+        (o.dispatches.length > 0 && o.status === 'LOADED');
+      if (!isPartial && !(showCompleted && wasPartialResolved)) return false;
+      return filterByDatePreset(o.orderDate, preset, {
+        day: dayVal,
+        month: monthVal,
+        fromDate,
+        toDate,
+      });
+    });
+  }, [data.orders, preset, dayVal, monthVal, fromDate, toDate, showCompleted, currentRole, currentWarehouseId]);
+
+  const handleCarryForward = (source: OrderRecord) => {
+    const eligibleTargets = data.orders.filter(
+      (t) =>
+        t.id !== source.id &&
+        t.partnerId === source.partnerId &&
+        (t.status === 'ORDERED' || t.status === 'CONFIRMED' || t.status === 'PARTIAL LOADING' || t.status === 'PARTIAL LOADED') &&
+        t.orderDate >= source.orderDate
+    );
+    const chosenId = carryTargetMap[source.id] || eligibleTargets[0]?.id;
+
+    try {
+      if (chosenId) {
+        const target = data.orders.find((t) => t.id === chosenId);
+        if (!target) return;
+        const result = carryForwardPartialOrder(source, target);
+        updateState((prev) => ({
+          ...prev,
+          orders: prev.orders.map((o) =>
+            o.id === source.id
+              ? result.updatedSource
+              : o.id === target.id
+                ? result.updatedTarget
+                : o
+          ),
+        }));
+        notify(`Carried forward ${result.carriedItemsCount} pending line(s) from ${source.id} to ${target.id}.`);
+      } else {
+        // Auto-create a follow-up carry-forward order for the same channel partner
+        const newOrderId = `ORD-${Date.now().toString().slice(-5)}`;
+        const draftTarget: OrderRecord = {
+          id: newOrderId,
+          orderDate: todayIst,
+          partnerId: source.partnerId,
+          partnerName: source.partnerName,
+          placedById: source.placedById,
+          placedByName: source.placedByName,
+          isFresh: false,
+          isUpdated: true,
+          status: 'ORDERED',
+          warehouseId: source.warehouseId,
+          warehouseName: source.warehouseName,
+          remarks: `Carry-forward follow-up from ${source.id}`,
+          tmtWeightMt: 0,
+          superlinksBundles: 0,
+          items: [],
+          dispatches: [],
+        };
+        const result = carryForwardPartialOrder(source, draftTarget);
+        updateState((prev) => ({
+          ...prev,
+          orders: [
+            result.updatedTarget,
+            ...prev.orders.map((o) => (o.id === source.id ? result.updatedSource : o)),
+          ],
+        }));
+        notify(`Created follow-up order ${newOrderId} with carried-forward balance from ${source.id}.`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to carry forward balance.', 'error');
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <DataToolbar
+        title="Partial Orders"
+        subtitle="Track partial dispatches, auto-close orders at 99%+ completion, and carry forward remaining balances to the same partner's next order"
+        onExportCsv={() =>
+          triggerCsvDownload(
+            'partial-orders.csv',
+            ['#', 'Order ID', 'Date', 'Channel Partner', 'Warehouse', 'Completion %', 'Status', 'Carry Forward To', 'Notes'],
+            rows.map((o, i) => [
+              i + 1,
+              o.id,
+              formatIndianDate(o.orderDate),
+              o.partnerName,
+              o.warehouseName || 'Unassigned',
+              `${o.completionPct ?? computeOrderCompletionPct(o.items)}%`,
+              o.status,
+              o.carriedForwardToOrderId || '',
+              o.remarks,
+            ])
+          )
+        }
+      />
+
+      <div className="no-print rounded-lg border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-end gap-3">
+        <label className="text-xs font-medium text-slate-700 space-y-1">
+          <span>Date Filter</span>
+          <select
+            value={preset}
+            onChange={(e) => setPreset(e.target.value as DateFilterPreset)}
+            className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm min-h-[38px]"
+          >
+            <option value="all">All Dates</option>
+            <option value="day">Day Wise</option>
+            <option value="month">Month Wise</option>
+            <option value="custom">Custom Range</option>
+          </select>
+        </label>
+        {preset === 'day' && (
+          <label className="text-xs font-medium text-slate-700 space-y-1">
+            <span>Select Day</span>
+            <input type="date" value={dayVal} onChange={(e) => setDayVal(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]" />
+          </label>
+        )}
+        {preset === 'month' && (
+          <label className="text-xs font-medium text-slate-700 space-y-1">
+            <span>Select Month</span>
+            <input type="month" value={monthVal} onChange={(e) => setMonthVal(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]" />
+          </label>
+        )}
+        {preset === 'custom' && (
+          <>
+            <label className="text-xs font-medium text-slate-700 space-y-1">
+              <span>From</span>
+              <input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]" />
+            </label>
+            <label className="text-xs font-medium text-slate-700 space-y-1">
+              <span>To</span>
+              <input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]" />
+            </label>
+          </>
+        )}
+        <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 pb-2 cursor-pointer ml-auto">
+          <input
+            type="checkbox"
+            checked={showCompleted}
+            onChange={(e) => setShowCompleted(e.target.checked)}
+            className="h-4 w-4 rounded border-slate-300 accent-[#1B2464]"
+          />
+          <span>Show completed &amp; carried-forward</span>
+        </label>
+      </div>
+
+      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+        <table className="w-full text-xs">
+          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+            <tr>
+              <th className="py-2.5 px-3 text-left font-medium">Order</th>
+              <th className="py-2.5 px-3 text-left font-medium">Channel Partner</th>
+              <th className="py-2.5 px-3 text-left font-medium">Warehouse</th>
+              <th className="py-2.5 px-3 text-left font-medium">Pending Items</th>
+              <th className="py-2.5 px-3 text-left font-medium w-36">Completion</th>
+              <th className="py-2.5 px-3 text-left font-medium">Status</th>
+              <th className="py-2.5 px-3 text-right font-medium">Carry Forward</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="py-8 text-center text-sm text-slate-500">
+                  No partial orders match this filter.
+                </td>
+              </tr>
+            ) : (
+              rows.map((o) => {
+                const pct = o.completionPct ?? computeOrderCompletionPct(o.items);
+                const pendingLines = o.items.filter((i) => i.pendingQty > 0.0001);
+                const isDone = pendingLines.length === 0 && !o.dispatches.some((d) => d.status === 'LOADING');
+                const eligibleTargets = data.orders.filter(
+                  (t) =>
+                    t.id !== o.id &&
+                    t.partnerId === o.partnerId &&
+                    (t.status === 'ORDERED' || t.status === 'CONFIRMED' || t.status === 'PARTIAL LOADING' || t.status === 'PARTIAL LOADED') &&
+                    t.orderDate >= o.orderDate
+                );
+
+                return (
+                  <tr key={o.id} className="hover:bg-slate-50 align-top">
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <div className="font-mono font-semibold text-slate-900">{o.id}</div>
+                      <div className="text-[11px] font-mono text-slate-500">{formatIndianDate(o.orderDate)}</div>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="font-medium text-slate-900">{o.partnerName}</div>
+                      <div className="text-[11px] text-slate-500">By {o.placedByName}</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                      {o.warehouseName || 'Unassigned'}
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-600">
+                      {pendingLines.length === 0 ? (
+                        <span className="text-emerald-700 font-medium">No pending balance</span>
+                      ) : (
+                        <ul className="space-y-0.5">
+                          {pendingLines.map((ln) => (
+                            <li key={ln.productId} className="font-mono">
+                              {ln.productName}: <strong className="text-amber-800">{ln.pendingQty} {ln.uom}</strong>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="flex items-center justify-between text-[11px] font-mono mb-1">
+                        <span>{pct}%</span>
+                        {pct >= 99 && <span className="text-emerald-700 font-sans font-semibold">Auto-Close</span>}
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${pct >= 99 || isDone ? 'bg-emerald-600' : 'bg-amber-500'}`}
+                          style={{ width: `${Math.min(100, pct)}%` }}
+                        />
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className={`font-semibold ${orderStatusClass(o.status)}`}>
+                        {isDone ? 'Order Completed' : o.status}
+                      </div>
+                      {o.autoClosedAt99 && (
+                        <div className="text-[10px] text-emerald-700 font-medium">Auto-closed at 99%+</div>
+                      )}
+                      {o.carriedForwardToOrderId && (
+                        <div className="text-[10px] text-blue-700 font-mono">
+                          Moved → {o.carriedForwardToOrderId}
+                        </div>
+                      )}
+                      {o.carriedForwardFromOrderIds && o.carriedForwardFromOrderIds.length > 0 && (
+                        <div className="text-[10px] text-indigo-700 font-mono">
+                          From {o.carriedForwardFromOrderIds.join(', ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      {pendingLines.length > 0 ? (
+                        <div className="inline-flex flex-col items-end gap-1">
+                          {eligibleTargets.length > 0 && (
+                            <select
+                              value={carryTargetMap[o.id] || eligibleTargets[0].id}
+                              onChange={(e) => setCarryTargetMap({ ...carryTargetMap, [o.id]: e.target.value })}
+                              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-mono"
+                            >
+                              {eligibleTargets.map((t) => (
+                                <option key={t.id} value={t.id}>{t.id} ({formatIndianDate(t.orderDate)})</option>
+                              ))}
+                            </select>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleCarryForward(o)}
+                            className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100"
+                          >
+                            {eligibleTargets.length > 0 ? 'Carry to Next Order' : 'Create Follow-Up'}
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-emerald-700 font-semibold">Done</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+export function AllOrdersView() {
+  const { data, todayIst, currentRole, currentWarehouseId } = useAppData();
+  const [preset, setPreset] = useState<DateFilterPreset>('all');
+  const [dayVal, setDayVal] = useState(todayIst);
+  const [monthVal, setMonthVal] = useState(todayIst.slice(0, 7));
+  const [yearVal, setYearVal] = useState(todayIst.slice(0, 4));
+  const [fromDate, setFromDate] = useState('2026-01-01');
+  const [toDate, setToDate] = useState(todayIst);
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [query, setQuery] = useState('');
+
+  const availableYears = useMemo(() => {
+    const years = new Set<string>([todayIst.slice(0, 4)]);
+    data.orders.forEach((o) => {
+      if (o.orderDate?.length >= 4) years.add(o.orderDate.slice(0, 4));
+    });
+    return Array.from(years).sort().reverse();
+  }, [data.orders, todayIst]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return data.orders.filter((o) => {
+      if (currentRole === 'warehouse' && currentWarehouseId && o.warehouseId !== currentWarehouseId) {
+        return false;
+      }
+      if (statusFilter !== 'ALL' && o.status !== statusFilter) return false;
+      if (!filterByDatePreset(o.orderDate, preset, { day: dayVal, month: monthVal, year: yearVal, fromDate, toDate })) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        o.id.toLowerCase().includes(q) ||
+        o.partnerName.toLowerCase().includes(q) ||
+        o.placedByName.toLowerCase().includes(q) ||
+        (o.warehouseName || '').toLowerCase().includes(q)
+      );
+    });
+  }, [data.orders, statusFilter, preset, dayVal, monthVal, yearVal, fromDate, toDate, query, currentRole, currentWarehouseId]);
+
+  const counts = useMemo(() => {
+    const c = { all: filtered.length, pending: 0, confirmed: 0, partial: 0, loaded: 0, rejected: 0 };
+    filtered.forEach((o) => {
+      if (o.status === 'ORDERED') c.pending += 1;
+      else if (o.status === 'CONFIRMED') c.confirmed += 1;
+      else if (o.status === 'PARTIAL LOADING' || o.status === 'PARTIAL LOADED' || o.status === 'LOADING') c.partial += 1;
+      else if (o.status === 'LOADED') c.loaded += 1;
+      else if (o.status === 'REJECTED' || o.status === 'CANCELLED') c.rejected += 1;
+    });
+    return c;
+  }, [filtered]);
+
+  return (
+    <div className="space-y-4">
+      <DataToolbar
+        title="All Orders Log"
+        subtitle="Unified ledger of pending, confirmed, partial, loaded, rejected, and cancelled orders with day, month, year, and custom date filters"
+        onExportCsv={() =>
+          triggerCsvDownload(
+            'all-orders-log.csv',
+            ['#', 'Order ID', 'Date', 'Channel Partner', 'Warehouse', 'Placed By', 'Driver Name', 'Driver Phone', 'TMT (MT)', 'Superlinks (Bundles)', 'Completion %', 'Status', 'Remarks'],
+            filtered.map((o, i) => {
+              const disp = o.dispatches[o.dispatches.length - 1];
+              return [
+                i + 1,
+                o.id,
+                formatIndianDate(o.orderDate),
+                o.partnerName,
+                o.warehouseName || 'Unassigned',
+                o.placedByName,
+                disp?.driverName || '',
+                disp?.driverNumber || '',
+                o.tmtWeightMt,
+                o.superlinksBundles,
+                `${o.completionPct ?? computeOrderCompletionPct(o.items)}%`,
+                o.status,
+                o.remarks,
+              ];
+            })
+          )
+        }
+      />
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-center">
+        {[
+          { label: 'Total', val: counts.all, cls: 'text-slate-900' },
+          { label: 'Pending', val: counts.pending, cls: 'text-amber-700' },
+          { label: 'Confirmed', val: counts.confirmed, cls: 'text-blue-700' },
+          { label: 'Partial / Loading', val: counts.partial, cls: 'text-indigo-700' },
+          { label: 'Loaded', val: counts.loaded, cls: 'text-emerald-700' },
+          { label: 'Rejected / Cancelled', val: counts.rejected, cls: 'text-red-700' },
+        ].map((k) => (
+          <div key={k.label} className="rounded-lg border border-slate-200 bg-white px-3 py-2.5">
+            <p className="text-[10px] uppercase tracking-wide text-slate-500 font-medium">{k.label}</p>
+            <p className={`text-xl font-bold font-mono tabular-nums ${k.cls}`}>{k.val}</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="no-print rounded-lg border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-end gap-3">
+        <label className="text-xs font-medium text-slate-700 space-y-1">
+          <span>Status</span>
+          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm min-h-[38px]">
+            <option value="ALL">All Statuses</option>
+            <option value="ORDERED">Pending (ORDERED)</option>
+            <option value="CONFIRMED">Confirmed</option>
+            <option value="PARTIAL LOADING">Partial Loading</option>
+            <option value="LOADING">Loading</option>
+            <option value="PARTIAL LOADED">Partial Loaded</option>
+            <option value="LOADED">Loaded / Completed</option>
+            <option value="REJECTED">Rejected</option>
+            <option value="CANCELLED">Cancelled</option>
+          </select>
+        </label>
+        <label className="text-xs font-medium text-slate-700 space-y-1">
+          <span>Date Filter</span>
+          <select value={preset} onChange={(e) => setPreset(e.target.value as DateFilterPreset)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm min-h-[38px]">
+            <option value="all">All Dates</option>
+            <option value="day">Day Wise</option>
+            <option value="month">Month Wise</option>
+            <option value="year">Year Wise</option>
+            <option value="custom">Custom Range</option>
+          </select>
+        </label>
+        {preset === 'day' && (
+          <label className="text-xs font-medium text-slate-700 space-y-1">
+            <span>Day</span>
+            <input type="date" value={dayVal} onChange={(e) => setDayVal(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]" />
+          </label>
+        )}
+        {preset === 'month' && (
+          <label className="text-xs font-medium text-slate-700 space-y-1">
+            <span>Month</span>
+            <input type="month" value={monthVal} onChange={(e) => setMonthVal(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]" />
+          </label>
+        )}
+        {preset === 'year' && (
+          <label className="text-xs font-medium text-slate-700 space-y-1">
+            <span>Year</span>
+            <select value={yearVal} onChange={(e) => setYearVal(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]">
+              {availableYears.map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        {preset === 'custom' && (
+          <>
+            <label className="text-xs font-medium text-slate-700 space-y-1">
+              <span>From</span>
+              <input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]" />
+            </label>
+            <label className="text-xs font-medium text-slate-700 space-y-1">
+              <span>To</span>
+              <input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} className="block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono min-h-[38px]" />
+            </label>
+          </>
+        )}
+        <label className="text-xs font-medium text-slate-700 space-y-1 flex-1 min-w-[180px]">
+          <span>Search</span>
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Order ID, partner, warehouse..." className="block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm min-h-[38px]" />
+        </label>
+      </div>
+
+      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+        <table className="w-full text-xs">
+          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+            <tr>
+              <th className="py-2.5 px-3 text-left font-medium">#</th>
+              <th className="py-2.5 px-3 text-left font-medium">Order ID / Date</th>
+              <th className="py-2.5 px-3 text-left font-medium">Channel Partner</th>
+              <th className="py-2.5 px-3 text-left font-medium">Warehouse</th>
+              <th className="py-2.5 px-3 text-left font-medium">Placed By</th>
+              <th className="py-2.5 px-3 text-left font-medium">Driver</th>
+              <th className="py-2.5 px-3 text-right font-medium">TMT [MT]</th>
+              <th className="py-2.5 px-3 text-right font-medium">Bundles</th>
+              <th className="py-2.5 px-3 text-right font-medium">Done %</th>
+              <th className="py-2.5 px-3 text-left font-medium">Status</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {filtered.length === 0 ? (
+              <tr>
+                <td colSpan={10} className="py-8 text-center text-sm text-slate-500">
+                  No orders match the selected status and date filter.
+                </td>
+              </tr>
+            ) : (
+              filtered.map((o, i) => {
+                const disp = o.dispatches[o.dispatches.length - 1];
+                const pct = o.completionPct ?? computeOrderCompletionPct(o.items);
+                return (
+                  <tr key={o.id} className="hover:bg-slate-50">
+                    <td className="py-2.5 px-3 font-mono text-slate-500">{i + 1}.</td>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <div className="font-mono font-semibold text-slate-900">{o.id}</div>
+                      <div className="font-mono text-[11px] text-slate-500">{formatIndianDate(o.orderDate)}</div>
+                    </td>
+                    <td className="py-2.5 px-3 font-medium text-slate-900">{o.partnerName}</td>
+                    <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">{o.warehouseName || '—'}</td>
+                    <td className="py-2.5 px-3 text-slate-600">{o.placedByName}</td>
+                    <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                      {disp?.driverName ? (
+                        <>
+                          <div>{disp.driverName}</div>
+                          <div className="font-mono text-[10px] text-slate-500">{disp.driverNumber}</div>
+                        </>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums font-medium">{o.tmtWeightMt}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{o.superlinksBundles}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{pct}%</td>
+                    <td className="py-2.5 px-3">
+                      <span className={`font-semibold ${orderStatusClass(o.status)}`}>{o.status}</span>
+                      {o.autoClosedAt99 && (
+                        <div className="text-[10px] text-emerald-700">99%+ Auto-Closed</div>
+                      )}
+                      {o.carriedForwardToOrderId && (
+                        <div className="text-[10px] text-blue-700 font-mono">→ {o.carriedForwardToOrderId}</div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>

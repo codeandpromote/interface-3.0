@@ -142,7 +142,23 @@ function mergeArrayById<T extends { id: string }>(existing: T[], incoming: T[]):
   return ordered;
 }
 
-export function getWorkspaceSnapshot(): {
+export function scopeWorkspaceForSession(
+  data: AppDataState,
+  session: { role: UserRole; warehouseId?: string }
+): AppDataState {
+  if (session.role === 'warehouse' && session.warehouseId) {
+    const whId = session.warehouseId;
+    return {
+      ...data,
+      warehouses: data.warehouses.filter((w) => w.id === whId),
+      warehouseStocks: data.warehouseStocks.filter((s) => s.warehouseId === whId),
+      orders: data.orders.filter((o) => o.warehouseId === whId),
+    };
+  }
+  return data;
+}
+
+export function getWorkspaceSnapshot(session?: { role: UserRole; warehouseId?: string }): {
   version: number;
   todayIst: string;
   updatedAt: string;
@@ -153,7 +169,7 @@ export function getWorkspaceSnapshot(): {
     version: store.version,
     todayIst: getIstDateStr(),
     updatedAt: store.updatedAt,
-    data: store.data,
+    data: session ? scopeWorkspaceForSession(store.data, session) : store.data,
   };
 }
 
@@ -188,6 +204,7 @@ function mergeEmployeeTelemetryOnly(
 export function saveWorkspaceForUser(input: {
   role: UserRole;
   email: string;
+  warehouseId?: string;
   state: Partial<AppDataState>;
   baseVersion?: number;
 }): { version: number; todayIst: string; updatedAt: string; data: AppDataState } {
@@ -210,15 +227,41 @@ export function saveWorkspaceForUser(input: {
     }
     nextData = normalized;
   } else if (input.role === 'warehouse') {
-    nextData = normalizeState({
-      ...current.data,
-      warehouseStocks: Array.isArray(incoming.warehouseStocks)
-        ? mergeArrayById(current.data.warehouseStocks, incoming.warehouseStocks)
-        : current.data.warehouseStocks,
-      orders: Array.isArray(incoming.orders)
-        ? mergeArrayById(current.data.orders, incoming.orders)
-        : current.data.orders,
-    });
+    if (input.warehouseId) {
+      const whId = input.warehouseId;
+      const otherStocks = current.data.warehouseStocks.filter((s) => s.warehouseId !== whId);
+      const ownExistingStocks = current.data.warehouseStocks.filter((s) => s.warehouseId === whId);
+      const ownIncomingStocks = Array.isArray(incoming.warehouseStocks)
+        ? incoming.warehouseStocks.filter((s) => s && s.warehouseId === whId)
+        : [];
+
+      const ownedOrderIds = new Set(
+        current.data.orders.filter((o) => o.warehouseId === whId).map((o) => o.id)
+      );
+      const otherOrders = current.data.orders.filter((o) => o.warehouseId !== whId);
+      const ownExistingOrders = current.data.orders.filter((o) => o.warehouseId === whId);
+      const ownIncomingOrders = Array.isArray(incoming.orders)
+        ? incoming.orders
+            .filter((o) => o && ownedOrderIds.has(o.id))
+            .map((o) => ({ ...o, warehouseId: whId }))
+        : [];
+
+      nextData = normalizeState({
+        ...current.data,
+        warehouseStocks: [...mergeArrayById(ownExistingStocks, ownIncomingStocks), ...otherStocks],
+        orders: [...mergeArrayById(ownExistingOrders, ownIncomingOrders), ...otherOrders],
+      });
+    } else {
+      nextData = normalizeState({
+        ...current.data,
+        warehouseStocks: Array.isArray(incoming.warehouseStocks)
+          ? mergeArrayById(current.data.warehouseStocks, incoming.warehouseStocks)
+          : current.data.warehouseStocks,
+        orders: Array.isArray(incoming.orders)
+          ? mergeArrayById(current.data.orders, incoming.orders)
+          : current.data.orders,
+      });
+    }
   } else {
     // ASO / CSE / Field employee: safe non-destructive merge on field operational collections only
     nextData = normalizeState({
@@ -266,7 +309,7 @@ export function saveWorkspaceForUser(input: {
     version: nextStore.version,
     todayIst: getIstDateStr(),
     updatedAt: nextStore.updatedAt,
-    data: nextStore.data,
+    data: scopeWorkspaceForSession(nextStore.data, { role: input.role, warehouseId: input.warehouseId }),
   };
 }
 

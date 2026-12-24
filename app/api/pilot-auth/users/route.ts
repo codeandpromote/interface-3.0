@@ -23,12 +23,14 @@ export async function POST(req: NextRequest) {
       name?: string;
       role?: string;
       password?: string;
+      warehouseId?: string;
     };
     const result = upsertPilotUser({
       email: String(body.email || ''),
       name: String(body.name || ''),
       role: String(body.role || 'employee'),
-      password: String(body.password || ''),
+      password: body.password ? String(body.password) : undefined,
+      warehouseId: body.warehouseId ? String(body.warehouseId) : undefined,
     });
     if (!result.ok) {
       return NextResponse.json({ error: result.error }, { status: result.status });

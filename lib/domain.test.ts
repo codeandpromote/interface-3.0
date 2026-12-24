@@ -7,10 +7,14 @@ import {
   calculateRouteDistanceKm,
   canAccessAdminView,
   canCreateQrcTicketForPartner,
+  carryForwardPartialOrder,
+  checkPartnerGeofence,
   completeLoadedTransition,
+  computeOrderCompletionPct,
   computeOrderTotals,
   confirmOrderTransition,
   deriveDailyAttendance,
+  filterByDatePreset,
   getDefaultRouteForRole,
   getIstDateStr,
   getIstTimeStr,
@@ -24,8 +28,10 @@ import {
   resolveUserRole,
   serializeCsv,
   superlinksBundlesToMt,
+  updateDispatchDetails,
   validateIndianPhone,
   validatePinCode,
+  VISIT_GEOFENCE_METERS,
 } from './domain';
 import type { AttendanceRecord, Employee, OrderRecord, QrcTicket, RoleAccess, WarehouseStock } from './types';
 
@@ -83,24 +89,52 @@ test('order confirm -> partial load -> complete loaded updates stock accurately'
     confirmed,
     makeStocks(),
     { 'p-8': 4, 'p-12': 4, 'p-sl-8x7x7': 200 },
-    { truckNumber: 'wb 19f 7644', loadingPosition: 'Position 1', remarks: 'Trip 1' }
+    { truckNumber: 'wb 19f 7644', driverName: 'Ramesh Das', driverNumber: '9876543210', loadingPosition: 'Position 1', remarks: 'Trip 1' }
   );
   assert.equal(partial.updatedOrder.status, 'PARTIAL LOADING');
   assert.equal(partial.updatedOrder.items[0].pendingQty, 2);
   assert.equal(partial.updatedStocks[0].quantity, 96);
   assert.equal(partial.updatedStocks[2].quantity, 1000);
+  assert.equal(partial.updatedOrder.dispatches[0].driverName, 'Ramesh Das');
+  assert.equal(partial.updatedOrder.dispatches[0].driverNumber, '9876543210');
 
   const loadedPartial = completeLoadedTransition(partial.updatedOrder, partial.dispatchId, 'INV-9001', 'Dispatched');
   assert.equal(loadedPartial.status, 'PARTIAL LOADED');
 
+  // Exceeding pending qty fails
   assert.throws(() =>
     applyLoadingTransition(
       confirmOrderTransition(makeOrder(), 'south', 'South Warehouse', 'ok'),
       makeStocks(),
       { 'p-8': 99 },
-      { truckNumber: 'WB 01 1234', loadingPosition: 'Position 1', remarks: '' }
+      { truckNumber: 'WB 01 1234', driverName: 'Ramesh Das', driverNumber: '9876543210', loadingPosition: 'Position 1' }
     )
   );
+
+  // Missing driver name or invalid 10-digit number fails; remarks optional
+  assert.throws(() =>
+    applyLoadingTransition(
+      confirmOrderTransition(makeOrder(), 'south', 'South Warehouse', 'ok'),
+      makeStocks(),
+      { 'p-8': 1 },
+      { truckNumber: 'WB 01 1234', driverName: '   ', driverNumber: '9876543210', loadingPosition: 'Position 1' }
+    )
+  );
+  assert.throws(() =>
+    applyLoadingTransition(
+      confirmOrderTransition(makeOrder(), 'south', 'South Warehouse', 'ok'),
+      makeStocks(),
+      { 'p-8': 1 },
+      { truckNumber: 'WB 01 1234', driverName: 'Suresh', driverNumber: '12345', loadingPosition: 'Position 1' }
+    )
+  );
+  const edited = updateDispatchDetails(partial.updatedOrder, partial.dispatchId, {
+    driverName: 'Mahesh Pal',
+    driverNumber: '9000011111',
+    remarks: '',
+  });
+  assert.equal(edited.dispatches[0].driverName, 'Mahesh Pal');
+  assert.equal(edited.dispatches[0].driverNumber, '9000011111');
 });
 
 test('rejectOrderTransition prevents rejecting already confirmed orders', () => {
@@ -379,4 +413,176 @@ test('deriveDailyAttendance computes Present/Absent/OnDuty/AutoClosed strictly f
   assert.equal(dec23.rows.find((r) => r.employee.id === 'e1')!.status, 'Absent');
 });
 
+test('2-Wheeler auto-checkout marks employee Absent while 4W and Public Transit remain Present', () => {
+  const emp = (id: string): Employee => ({
+    id,
+    name: id,
+    code: id,
+    department: 'AKSPL',
+    positionId: 'pos-1',
+    positionName: 'ASO',
+    leaderName: 'Admin',
+    email: `${id}@akspl.in`,
+    phone: '9000000000',
+    altPhone: '',
+    districtId: 'd-1',
+    districtName: 'North 24 PGS',
+    address: '',
+    city: '',
+    landmark: '',
+    pinCode: '743263',
+    geoLat: 22.84,
+    geoLng: 88.65,
+    territories: [],
+    role: 'aso',
+    active: true,
+    todayStatus: 'Present',
+  });
+  const base = {
+    date: '2026-12-23',
+    startTime: '09:00:00',
+    endTime: '',
+    startOdometer: 100,
+    endOdometer: null,
+    odometerDistanceKm: null,
+    gpsDistanceKm: 0,
+    startLat: 22.8,
+    startLng: 88.6,
+    endLat: null,
+    endLng: null,
+    startOdoImage: '',
+    endOdoImage: '',
+    routePoints: [],
+  };
+  const recs: AttendanceRecord[] = [
+    { ...base, id: 'a-2w', employeeId: 'e2w', employeeName: '2W User', positionName: 'ASO', vehicleType: '2 Wheeler Vehicle' },
+    { ...base, id: 'a-4w', employeeId: 'e4w', employeeName: '4W User', positionName: 'ASO', vehicleType: '4 Wheeler Vehicle' },
+    { ...base, id: 'a-pt', employeeId: 'ept', employeeName: 'PT User', positionName: 'ASO', vehicleType: 'Public Transit' },
+  ];
+  const { next, closedCount } = autoCheckoutStaleAttendance(recs, '2026-12-24');
+  assert.equal(closedCount, 3);
+  assert.equal(next.find((r) => r.id === 'a-2w')!.markedAbsentAutoCheckout, true);
+  assert.equal(next.find((r) => r.id === 'a-4w')!.markedAbsentAutoCheckout, false);
+  assert.equal(next.find((r) => r.id === 'a-pt')!.markedAbsentAutoCheckout, false);
 
+  const summary = deriveDailyAttendance([emp('e2w'), emp('e4w'), emp('ept')], next, '2026-12-23');
+  assert.equal(summary.rows.find((r) => r.employee.id === 'e2w')!.status, 'Absent');
+  assert.equal(summary.rows.find((r) => r.employee.id === 'e4w')!.status, 'Present');
+  assert.equal(summary.rows.find((r) => r.employee.id === 'ept')!.status, 'Present');
+  assert.equal(summary.present, 2);
+  assert.equal(summary.absent, 1);
+});
+
+test('partial order >= 99% auto-closes as completed and < 99% stays carry-forward eligible', () => {
+  const baseOrder: OrderRecord = {
+    ...makeOrder(),
+    tmtWeightMt: 100,
+    superlinksBundles: 0,
+    items: [
+      { productId: 'p-8', productName: '8 mm', typeName: 'TATA TISCON', uom: 'MT', orderedQty: 100, pendingQty: 100, loadedQty: 0 },
+    ],
+  };
+  const confirmed = confirmOrderTransition(baseOrder, 'south', 'South Warehouse', 'ok');
+  const loaded99 = applyLoadingTransition(
+    confirmed,
+    makeStocks(),
+    { 'p-8': 99.1 },
+    { truckNumber: 'WB 01 9999', driverName: 'Amit Roy', driverNumber: '9876500001', loadingPosition: 'Position 1' }
+  );
+  assert.equal(loaded99.autoClosedAt99, true);
+  assert.equal(loaded99.updatedOrder.status, 'LOADING');
+  assert.equal(loaded99.updatedOrder.items[0].pendingQty, 0);
+  assert.equal(loaded99.updatedOrder.completionPct, 100);
+  const completed99 = completeLoadedTransition(loaded99.updatedOrder, loaded99.dispatchId, 'INV-99');
+  assert.equal(completed99.status, 'LOADED');
+  assert.equal(completed99.autoClosedAt99, true);
+
+  assert.equal(computeOrderCompletionPct([{ orderedQty: 100, loadedQty: 98.5, uom: 'MT' }]), 98.5);
+
+  const partial80 = applyLoadingTransition(
+    confirmOrderTransition(baseOrder, 'south', 'South Warehouse', 'ok'),
+    makeStocks(),
+    { 'p-8': 80 },
+    { truckNumber: 'WB 01 8000', driverName: 'Amit Roy', driverNumber: '9876500001', loadingPosition: 'Position 1' }
+  );
+  assert.equal(partial80.autoClosedAt99, false);
+  assert.equal(partial80.updatedOrder.status, 'PARTIAL LOADING');
+  assert.equal(partial80.updatedOrder.items[0].pendingQty, 20);
+});
+
+test('carryForwardPartialOrder merges pending balance into same partner next order and blocks cross-partner', () => {
+  const source: OrderRecord = {
+    ...makeOrder(),
+    id: 'ORD-OLD',
+    partnerId: 'cp-1',
+    status: 'PARTIAL LOADED',
+    items: [
+      { productId: 'p-8', productName: '8 mm', typeName: 'TATA TISCON', uom: 'MT', orderedQty: 10, loadedQty: 6, pendingQty: 4 },
+    ],
+  };
+  const nextSamePartner: OrderRecord = {
+    ...makeOrder(),
+    id: 'ORD-NEW',
+    partnerId: 'cp-1',
+    status: 'CONFIRMED',
+    items: [
+      { productId: 'p-8', productName: '8 mm', typeName: 'TATA TISCON', uom: 'MT', orderedQty: 5, loadedQty: 0, pendingQty: 5 },
+    ],
+  };
+  const otherPartner: OrderRecord = {
+    ...nextSamePartner,
+    id: 'ORD-OTHER',
+    partnerId: 'cp-9',
+  };
+
+  assert.throws(() => carryForwardPartialOrder(source, otherPartner));
+  const merged = carryForwardPartialOrder(source, nextSamePartner);
+  assert.equal(merged.carriedItemsCount, 1);
+  assert.equal(merged.updatedSource.status, 'LOADED');
+  assert.equal(merged.updatedSource.items[0].pendingQty, 0);
+  assert.equal(merged.updatedSource.carriedForwardToOrderId, 'ORD-NEW');
+  assert.equal(merged.updatedTarget.items[0].orderedQty, 9);
+  assert.equal(merged.updatedTarget.items[0].pendingQty, 9);
+  assert.deepEqual(merged.updatedTarget.carriedForwardFromOrderIds, ['ORD-OLD']);
+});
+
+test('filterByDatePreset handles all, day, month, year, and custom ranges', () => {
+  assert.equal(filterByDatePreset('2026-12-24', 'all', {}), true);
+  assert.equal(filterByDatePreset('2026-12-24', 'day', { day: '2026-12-24' }), true);
+  assert.equal(filterByDatePreset('2026-12-23', 'day', { day: '2026-12-24' }), false);
+  assert.equal(filterByDatePreset('2026-12-24', 'month', { month: '2026-12' }), true);
+  assert.equal(filterByDatePreset('2026-11-30', 'month', { month: '2026-12' }), false);
+  assert.equal(filterByDatePreset('2026-01-01', 'year', { year: '2026' }), true);
+  assert.equal(filterByDatePreset('2025-12-31', 'year', { year: '2026' }), false);
+  assert.equal(filterByDatePreset('2026-12-15', 'custom', { fromDate: '2026-12-10', toDate: '2026-12-20' }), true);
+  assert.equal(filterByDatePreset('2026-12-21', 'custom', { fromDate: '2026-12-10', toDate: '2026-12-20' }), false);
+});
+
+test('checkPartnerGeofence enforces strict 100 m radius and handles missing coords', () => {
+  assert.equal(VISIT_GEOFENCE_METERS, 100);
+  // Same spot = 0 m
+  const exact = checkPartnerGeofence(22.8428, 88.6552, 22.8428, 88.6552);
+  assert.equal(exact.allowed, true);
+  assert.equal(exact.distanceMeters, 0);
+
+  // ~55 m north (0.0005 deg lat ≈ 55.6 m)
+  const inside = checkPartnerGeofence(22.8433, 88.6552, 22.8428, 88.6552);
+  assert.equal(inside.allowed, true);
+  assert.ok(inside.distanceMeters !== null && inside.distanceMeters <= 100);
+
+  // ~220 m north (0.002 deg lat ≈ 222 m)
+  const outside = checkPartnerGeofence(22.8448, 88.6552, 22.8428, 88.6552);
+  assert.equal(outside.allowed, false);
+  assert.ok(outside.distanceMeters !== null && outside.distanceMeters > 100);
+  assert.ok(outside.reason?.includes('100 m'));
+
+  // Missing partner coordinates
+  const noPartner = checkPartnerGeofence(22.8428, 88.6552, undefined, undefined);
+  assert.equal(noPartner.allowed, false);
+  assert.equal(noPartner.hasPartnerCoords, false);
+
+  // Missing user GPS coordinates
+  const noUser = checkPartnerGeofence(null, null, 22.8428, 88.6552);
+  assert.equal(noUser.allowed, false);
+  assert.equal(noUser.hasPartnerCoords, true);
+});

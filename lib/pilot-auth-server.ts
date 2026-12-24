@@ -10,6 +10,11 @@ export interface PilotUserRecord {
   role: UserRole;
   passwordHash: string;
   updatedAt: string;
+  warehouseId?: string;
+  boundDeviceId?: string;
+  boundDeviceLabel?: string;
+  boundAt?: string;
+  tokenVersion?: number;
 }
 
 export interface PilotUserPublic {
@@ -17,6 +22,10 @@ export interface PilotUserPublic {
   name: string;
   role: UserRole;
   updatedAt: string;
+  warehouseId?: string;
+  hasBoundDevice?: boolean;
+  boundDeviceLabel?: string;
+  boundAt?: string;
 }
 
 interface PilotStoreShape {
@@ -28,8 +37,12 @@ export interface PilotSessionPayload {
   email: string;
   name: string;
   role: UserRole;
+  warehouseId?: string;
+  tokenVersion: number;
   exp: number;
 }
+
+const FIELD_DEVICE_BOUND_ROLES: UserRole[] = ['aso', 'cse', 'employee'];
 
 const VALID_ROLES: UserRole[] = ['admin', 'aso', 'cse', 'warehouse', 'employee'];
 const TOKEN_TTL_SECONDS = 60 * 60 * 12; // 12 hours
@@ -129,11 +142,32 @@ function writeStore(next: PilotStoreShape): void {
   }
 }
 
-export function issueSessionToken(user: { email: string; name: string; role: UserRole }): string {
+function toPublicUser(u: PilotUserRecord): PilotUserPublic {
+  return {
+    email: u.email,
+    name: u.name,
+    role: u.role,
+    updatedAt: u.updatedAt,
+    warehouseId: u.warehouseId,
+    hasBoundDevice: Boolean(u.boundDeviceId),
+    boundDeviceLabel: u.boundDeviceLabel,
+    boundAt: u.boundAt,
+  };
+}
+
+export function issueSessionToken(user: {
+  email: string;
+  name: string;
+  role: UserRole;
+  warehouseId?: string;
+  tokenVersion?: number;
+}): string {
   const payload: PilotSessionPayload = {
     email: normalizeEmail(user.email),
     name: user.name,
     role: user.role,
+    warehouseId: user.warehouseId,
+    tokenVersion: user.tokenVersion ?? 0,
     exp: Math.floor(Date.now() / 1000) + TOKEN_TTL_SECONDS,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -162,7 +196,24 @@ export function verifySessionHeader(authHeader: string | null): PilotSessionPayl
     if (payload.exp < Math.floor(Date.now() / 1000)) {
       return null;
     }
-    return payload;
+    // Check live revocation / tokenVersion & authoritative warehouseId
+    const envAdmin = getEnvAdmin();
+    if (envAdmin && normalizeEmail(payload.email) === envAdmin.email) {
+      return { ...payload, tokenVersion: 0 };
+    }
+    const store = readStore();
+    const record = store.users[normalizeEmail(payload.email)];
+    if (!record) return null;
+    const currentVersion = record.tokenVersion ?? 0;
+    if ((payload.tokenVersion ?? 0) !== currentVersion) {
+      return null;
+    }
+    return {
+      ...payload,
+      role: record.role,
+      warehouseId: record.warehouseId,
+      tokenVersion: currentVersion,
+    };
   } catch {
     return null;
   }
@@ -224,7 +275,8 @@ export function claimInitialAdmin(
 
 export function authenticatePilotUser(
   rawEmail: string,
-  password: string
+  password: string,
+  deviceInfo?: { deviceId?: string; deviceLabel?: string }
 ): { ok: true; token: string; user: PilotUserPublic } | { ok: false; status: number; error: string } {
   const email = normalizeEmail(rawEmail);
   if (!isValidEmail(email) || !password) {
@@ -235,7 +287,7 @@ export function authenticatePilotUser(
   if (envAdmin && email === envAdmin.email) {
     if (constantTimeEqualsString(password, envAdmin.password)) {
       const updatedAt = new Date().toISOString();
-      const token = issueSessionToken({ email: envAdmin.email, name: 'Admin', role: 'admin' });
+      const token = issueSessionToken({ email: envAdmin.email, name: 'Admin', role: 'admin', tokenVersion: 0 });
       return {
         ok: true,
         token,
@@ -246,33 +298,63 @@ export function authenticatePilotUser(
   }
 
   const store = readStore();
-  const record = store.users[email];
+  let record = store.users[email];
   if (!record || !verifyPassword(password, record.passwordHash)) {
     return { ok: false, status: 401, error: 'Invalid email or password.' };
   }
 
-  const token = issueSessionToken({ email: record.email, name: record.name, role: record.role });
+  // Enforce single-device binding for field roles (aso, cse, employee)
+  if (FIELD_DEVICE_BOUND_ROLES.includes(record.role)) {
+    const cleanDeviceId = (deviceInfo?.deviceId || '').trim().slice(0, 128);
+    const cleanLabel = (deviceInfo?.deviceLabel || 'Mobile / Web Browser').trim().slice(0, 100);
+    if (!cleanDeviceId || cleanDeviceId.length < 8) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Device identifier is required for field employee sign-in. Refresh and try again.',
+      };
+    }
+    if (record.boundDeviceId) {
+      if (!constantTimeEqualsString(record.boundDeviceId, cleanDeviceId)) {
+        return {
+          ok: false,
+          status: 403,
+          error: `This account is already bound to "${record.boundDeviceLabel || 'another device'}". Ask Admin to revoke the old device before signing in here.`,
+        };
+      }
+    } else {
+      const nowIso = new Date().toISOString();
+      record = {
+        ...record,
+        boundDeviceId: cleanDeviceId,
+        boundDeviceLabel: cleanLabel,
+        boundAt: nowIso,
+      };
+      writeStore({
+        claimed: store.claimed,
+        users: { ...store.users, [email]: record },
+      });
+    }
+  }
+
+  const token = issueSessionToken({
+    email: record.email,
+    name: record.name,
+    role: record.role,
+    warehouseId: record.warehouseId,
+    tokenVersion: record.tokenVersion ?? 0,
+  });
   return {
     ok: true,
     token,
-    user: {
-      email: record.email,
-      name: record.name,
-      role: record.role,
-      updatedAt: record.updatedAt,
-    },
+    user: toPublicUser(record),
   };
 }
 
 export function listPilotUsersPublic(): PilotUserPublic[] {
   const envAdmin = getEnvAdmin();
   const store = readStore();
-  const list: PilotUserPublic[] = Object.values(store.users).map((u) => ({
-    email: u.email,
-    name: u.name,
-    role: u.role,
-    updatedAt: u.updatedAt,
-  }));
+  const list: PilotUserPublic[] = Object.values(store.users).map(toPublicUser);
   if (envAdmin && !store.users[envAdmin.email]) {
     list.unshift({
       email: envAdmin.email,
@@ -288,7 +370,8 @@ export function upsertPilotUser(input: {
   email: string;
   name: string;
   role: string;
-  password: string;
+  password?: string;
+  warehouseId?: string;
 }): { ok: true; user: PilotUserPublic } | { ok: false; status: number; error: string } {
   const email = normalizeEmail(input.email);
   if (!isValidEmail(email)) {
@@ -296,9 +379,6 @@ export function upsertPilotUser(input: {
   }
   if (!isValidRole(input.role)) {
     return { ok: false, status: 400, error: 'Invalid role selected.' };
-  }
-  if (input.password.length < 8) {
-    return { ok: false, status: 400, error: 'Password must be at least 8 characters.' };
   }
   const envAdmin = getEnvAdmin();
   if (envAdmin && email === envAdmin.email) {
@@ -309,14 +389,35 @@ export function upsertPilotUser(input: {
     };
   }
   const store = readStore();
+  const existing = store.users[email];
+  const pwd = input.password || '';
+  if (!existing && pwd.length < 8) {
+    return { ok: false, status: 400, error: 'Password must be at least 8 characters.' };
+  }
+  if (pwd && pwd.length < 8) {
+    return { ok: false, status: 400, error: 'Password must be at least 8 characters.' };
+  }
+  const warehouseId =
+    input.role === 'warehouse'
+      ? (input.warehouseId || existing?.warehouseId || '').trim().slice(0, 64)
+      : undefined;
+  if (input.role === 'warehouse' && !warehouseId) {
+    return { ok: false, status: 400, error: 'Assign a warehouse for warehouse login accounts.' };
+  }
+
   const updatedAt = new Date().toISOString();
-  const name = input.name.trim().slice(0, 80) || email.split('@')[0];
+  const name = input.name.trim().slice(0, 80) || existing?.name || email.split('@')[0];
   const record: PilotUserRecord = {
     email,
     name,
     role: input.role,
-    passwordHash: hashPassword(input.password),
+    passwordHash: pwd ? hashPassword(pwd) : existing.passwordHash,
     updatedAt,
+    warehouseId,
+    boundDeviceId: existing?.boundDeviceId,
+    boundDeviceLabel: existing?.boundDeviceLabel,
+    boundAt: existing?.boundAt,
+    tokenVersion: existing?.tokenVersion ?? 0,
   };
   writeStore({
     claimed: true,
@@ -324,6 +425,36 @@ export function upsertPilotUser(input: {
   });
   return {
     ok: true,
-    user: { email, name, role: input.role, updatedAt },
+    user: toPublicUser(record),
+  };
+}
+
+export function revokeUserDevice(
+  rawEmail: string
+): { ok: true; user: PilotUserPublic } | { ok: false; status: number; error: string } {
+  const email = normalizeEmail(rawEmail);
+  if (!isValidEmail(email)) {
+    return { ok: false, status: 400, error: 'Enter a valid email address.' };
+  }
+  const store = readStore();
+  const existing = store.users[email];
+  if (!existing) {
+    return { ok: false, status: 404, error: 'User account not found.' };
+  }
+  const updated: PilotUserRecord = {
+    ...existing,
+    boundDeviceId: undefined,
+    boundDeviceLabel: undefined,
+    boundAt: undefined,
+    tokenVersion: (existing.tokenVersion ?? 0) + 1,
+    updatedAt: new Date().toISOString(),
+  };
+  writeStore({
+    claimed: store.claimed,
+    users: { ...store.users, [email]: updated },
+  });
+  return {
+    ok: true,
+    user: toPublicUser(updated),
   };
 }
