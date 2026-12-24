@@ -204,10 +204,10 @@ export function DashboardView({ onNavigate }: { onNavigate: (tab: string) => voi
             <ClipboardCheck className="h-4 w-4 text-amber-600" />
           </div>
           <p className="mt-2 text-lg font-semibold text-slate-900 font-mono tabular-nums leading-tight">
-            {metrics.confirmedTmt.toLocaleString()} MT
+            {metrics.confirmedTmt.toLocaleString('en-IN')} MT
           </p>
           <p className="mt-1 text-xs text-slate-600 font-mono tabular-nums">
-            Superlinks · {metrics.confirmedSl.toLocaleString()} Bundles
+            Superlinks · {metrics.confirmedSl.toLocaleString('en-IN')} Bundles
           </p>
         </button>
 
@@ -221,10 +221,10 @@ export function DashboardView({ onNavigate }: { onNavigate: (tab: string) => voi
             <Layers className="h-4 w-4 text-slate-500" />
           </div>
           <p className="mt-2 text-lg font-semibold text-slate-900 font-mono tabular-nums leading-tight">
-            {metrics.tmtStockTotal.toLocaleString()} MT
+            {metrics.tmtStockTotal.toLocaleString('en-IN')} MT
           </p>
           <p className="mt-1 text-xs text-slate-600 font-mono tabular-nums">
-            Superlinks · {metrics.slStockTotal.toLocaleString()} Bundles
+            Superlinks · {metrics.slStockTotal.toLocaleString('en-IN')} Bundles
           </p>
         </button>
       </div>
@@ -321,10 +321,10 @@ export function DashboardView({ onNavigate }: { onNavigate: (tab: string) => voi
                   <tr key={row.productId} className="hover:bg-slate-50">
                     <td className="py-2 px-3 font-medium text-slate-800">{row.name}</td>
                     <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700">
-                      {row.south.toLocaleString()}
+                      {row.south.toLocaleString('en-IN')}
                     </td>
                     <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700">
-                      {row.north.toLocaleString()}
+                      {row.north.toLocaleString('en-IN')}
                     </td>
                   </tr>
                 ))}
@@ -359,10 +359,10 @@ export function DashboardView({ onNavigate }: { onNavigate: (tab: string) => voi
                   <tr key={row.productId} className="hover:bg-slate-50">
                     <td className="py-2 px-3 font-medium text-amber-700">{row.name}</td>
                     <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700">
-                      {row.ordered.toLocaleString()}
+                      {row.ordered.toLocaleString('en-IN')}
                     </td>
                     <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900 font-medium">
-                      {row.confirmed.toLocaleString()}
+                      {row.confirmed.toLocaleString('en-IN')}
                     </td>
                   </tr>
                 ))}

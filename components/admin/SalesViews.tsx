@@ -358,11 +358,11 @@ export function WarehouseStockView({ warehouseId }: { warehouseId: string }) {
                   <td className="py-2.5 px-3 text-xs text-slate-700">{s.productTypeName}</td>
                   <td className="py-2.5 px-3 font-medium text-slate-900">{s.productName}</td>
                   <td className="py-2.5 px-3 text-right font-mono tabular-nums font-medium text-slate-900">
-                    {s.quantity.toLocaleString()}
+                    {s.quantity.toLocaleString('en-IN')}
                   </td>
                   <td className="py-2.5 px-3 text-xs text-slate-600">{s.uom}</td>
                   <td className="py-2.5 px-3 text-right font-mono tabular-nums text-xs text-slate-600">
-                    {roundNum(estMt, 2).toLocaleString()}
+                    {roundNum(estMt, 2).toLocaleString('en-IN')}
                   </td>
                   <td className="py-2.5 px-3 text-right">
                     <button

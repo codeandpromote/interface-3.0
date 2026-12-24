@@ -355,9 +355,11 @@ export function LoginGate({ children, portalName, allowedRoles }: LoginGateProps
                   </label>
 
                   {mode !== 'reset' && (
-                    <label className="block text-xs font-medium text-slate-700 space-y-1">
-                      <span className="flex items-center justify-between">
-                        <span>{mode === 'claim' ? 'Create Admin Password (min 8 chars)' : 'Password'}</span>
+                    <div className="block text-xs font-medium text-slate-700 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <label htmlFor="login-password">
+                          {mode === 'claim' ? 'Create Admin Password (min 8 chars)' : 'Password'}
+                        </label>
                         {mode === 'login' && (
                           <button
                             type="button"
@@ -371,9 +373,10 @@ export function LoginGate({ children, portalName, allowedRoles }: LoginGateProps
                             Forgot password?
                           </button>
                         )}
-                      </span>
+                      </div>
                       <div className="relative">
                         <input
+                          id="login-password"
                           type={showPassword ? 'text' : 'password'}
                           autoComplete={mode === 'claim' ? 'new-password' : 'current-password'}
                           placeholder={mode === 'claim' ? 'Minimum 8 characters' : 'Enter your password'}
@@ -390,7 +393,7 @@ export function LoginGate({ children, portalName, allowedRoles }: LoginGateProps
                           {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                         </button>
                       </div>
-                    </label>
+                    </div>
                   )}
 
                   {mode === 'claim' && (
