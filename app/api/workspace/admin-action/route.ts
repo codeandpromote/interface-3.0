@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifySessionHeader } from '@/lib/pilot-auth-server';
 import { runAdminWorkspaceAction } from '@/lib/workspace-server';
 
+export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {

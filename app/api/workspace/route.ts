@@ -3,6 +3,7 @@ import { verifySessionHeader } from '@/lib/pilot-auth-server';
 import { getWorkspaceSnapshot, saveWorkspaceForUser } from '@/lib/workspace-server';
 import type { AppDataState } from '@/lib/types';
 
+export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {

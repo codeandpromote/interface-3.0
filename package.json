@@ -5,16 +5,11 @@
   "scripts": {
     "dev": "next dev -p 3000",
     "build": "next build",
-    "start": "next start -p 3000",
+    "start": "next start -H 0.0.0.0",
     "lint": "eslint ."
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
-    "@hookform/resolvers": "^5.2.1",
-    "@types/leaflet": "^1.9.23",
-    "@vis.gl/react-google-maps": "^1.5.5",
     "autoprefixer": "^10.4.21",
-    "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "firebase": "^11.10.0",
     "leaflet": "^1.9.4",
@@ -26,13 +21,13 @@
     "react": "^19.2.1",
     "react-dom": "^19.2.1",
     "recharts": "^3.1.0",
-    "tailwind-merge": "^3.3.1",
-    "zod": "^3.25.0"
+    "tailwind-merge": "^3.3.1"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@tailwindcss/postcss": "4.1.11",
     "@tailwindcss/typography": "^0.5.19",
+    "@types/leaflet": "^1.9.23",
     "@types/node": "^20",
     "@types/qrcode": "^1.5.5",
     "@types/react": "^19",
